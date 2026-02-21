@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 ## What it is
 
 `DictHandler_ZC` is a VBA 64-bit, Zero-COM hash map implementation centered on `src/dictHandler.cls`, designed for deterministic key/value storage with explicit runtime error semantics.
@@ -511,6 +512,521 @@ Passing any non-String key raises Err 5.
 - Hashing cost scales with key length.
 - Keys()/Items() return 0-based snapshot arrays.
 - Order of snapshots reflects insertion order but is not contractual.
+=======
+## What it is
+
+`DictHandler_ZC` is a VBA 64-bit, Zero-COM hash map implementation centered on `src/dictHandler.cls`, designed for deterministic key/value storage with explicit runtime error semantics.
+
+It provides a native associative container for environments where `Scripting.Dictionary`, `Collection`, or other COM-dependent containers are not acceptable due to deployment constraints, policy restrictions, or strict reproducibility requirements.
+
+The module addresses a common gap in large Excel/VBA data pipelines: predictable dictionary-like behavior at high entry counts, while keeping control over hashing, chaining, load factors, and cleanup behavior.
+
+Core implementation uses power-of-two bucket arrays, separate chaining, and tombstone-based lifecycle accounting, with maintenance paths (`RehashGrow`, `RehashClean`) that keep average lookup/update costs close to O(1) under sustained insert/remove workloads.
+
+Keys are strictly `String` under binary comparison semantics, and values are stored as `Variant` without implicit coercion. This design preserves caller intent and avoids silent type conversion side effects.
+
+Error behavior is explicit by contract: invalid or missing key operations raise `Err 5`, and duplicate inserts raise `Err 457`. This makes failure modes deterministic and testable in automation-heavy VBA projects.
+
+Typical usage scenarios include high-volume ETL macros, JSON/object assembly layers, intermediate indexing for worksheet joins, and deterministic in-memory caches in 64-bit Office runtimes.
+
+Keywords: VBA 64-bit, Zero-COM, deterministic hash map, separate chaining, tombstones, explicit errors, load-factor maintenance, large-scale key/value indexing.
+
+Typical limits to keep in mind: only `String` keys are supported, hashing cost scales with key length (O(k)), and extremely long keys can dominate runtime even when table operations are otherwise efficient.
+
+### Summary
+A deterministic, Zero-COM, 64-bit VBA hash map for high-volume `String -> Variant` workloads with explicit error contracts and controlled rehash/tombstone behavior.
+
+It is not intended as a drop-in replacement for every Scripting.Dictionary usage, but as a controlled infrastructure component for scenarios where strict key typing, deterministic behavior, and large in-memory datasets are required.
+
+## Design goals
+
+- **Zero-COM core**: implement dictionary behavior without `Scripting.Dictionary`, `Collection`, or external COM dependencies, so deployment is stable in restricted VBA environments.
+- **Determinism**: ensure repeatable behavior for key validation, hashing, lookup/update semantics, and error paths under identical inputs.
+- **Scalability**: support large in-memory datasets (100k-500k+ entries) with average O(1) map operations and bounded maintenance strategies.
+- **Controlled load factors**: use explicit thresholds for grow/clean paths to limit chain growth, control tombstone pressure, and keep lookup latency stable.
+- **Explicit error contract**: enforce predictable runtime errors (`Err 5`, `Err 457`, overflow guard) instead of silent fallbacks.
+- **No implicit coercion**: accept only `String` keys and keep `Variant` payloads as provided, avoiding hidden type conversions.
+- **Operational robustness under churn**: remain stable under mixed insert/remove patterns via tombstone accounting plus periodic compaction (`RehashClean`).
+- **64-bit focus**: optimize for modern Office/VBA 64-bit runtimes, including numeric safety in capacity growth paths and large-array operation patterns.
+
+## When to use it / When NOT to use it
+
+### When to use it
+
+- Large ETL or transformation workflows in Excel/VBA where in-memory key lookup is a core operation.
+- Workloads with sustained cardinality above ~100k entries, where controlled load-factor behavior matters.
+- Runtime environments that must avoid COM-bound containers and require a Zero-COM internal core.
+- Pipelines that require deterministic key semantics and reproducible error behavior across executions.
+- Codebases that need explicit error contracts for invalid keys, missing keys, and duplicate inserts.
+- Mutation-heavy workloads with significant insert/remove churn, where tombstone cleanup and rehash maintenance are relevant.
+
+### When NOT to use it
+
+- Data models that require non-String keys (numeric, object, or composite key types without external encoding).
+- Projects that must support VBA 32-bit as a hard compatibility target.
+- Flows that require strict contractual ordering guarantees beyond snapshot behavior.
+- Small datasets where minimal code surface and simpler native structures are preferred over infrastructure-grade controls.
+- Scenarios requiring built-in persistence, durability, or on-disk indexing semantics.
+- Scenarios requiring concurrent multi-thread access or thread-safe mutation patterns.
+
+## Architecture overview
+
+### Core storage model
+
+`dictHandler` uses an in-memory hash map with two primary arrays:
+
+- `mBuckets() As Long`: bucket heads, sized to a power of two, initialized to `-1`.
+- `mEntries() As Entry`: entry records (append-oriented for used slots), where each record contains key/value payload and chain metadata.
+
+Power-of-two sizing is intentional: bucket lookup uses bit masking, avoiding modulo in the hot path.
+
+### Indexing and entry layout
+
+Bucket selection is computed as:
+
+```vb
+bucket = hash And (capacity - 1)
+```
+
+Each entry stores:
+
+- `Key As String`
+- `Value As Variant`
+- `Hash As Long`
+- `NextIndex As Long`
+- `State As Byte` (`0=Unused`, `1=Live`, `2=Tombstone`)
+
+This layout keeps chain traversal local to indices and avoids object indirection.
+
+### Chaining and collision handling
+
+Collisions are resolved with separate chaining. `mBuckets(bucket)` points to the first entry index in that bucket chain, and each entry links to the next via `NextIndex`.
+
+Lookup walks only the chain for the selected bucket and validates both hash and binary key equality.
+
+### Tombstone lifecycle
+
+On remove, the entry is unlinked from the active chain, `Key/Value` are cleared, and state becomes tombstone. Tombstones remain in used-space accounting until compaction.
+
+This preserves structural accounting under churn while avoiding immediate full compaction on every remove.
+
+### RehashGrow and RehashClean
+
+- **RehashGrow**: doubles capacity, then rebuilds bucket heads and `NextIndex` links for live entries.
+- **RehashClean**: compacts live entries into a fresh contiguous region, resets tombstones, and rebuilds buckets.
+
+Grow is triggered by used-load pressure; clean is triggered by tombstone ratio / used-load thresholds.
+
+### Load factors
+
+Two load views are tracked:
+
+- **LiveLoadFactor** = `liveCount / bucketCount`
+- **UsedLoadFactor** = `usedCount / bucketCount` (includes tombstone history)
+
+Using both avoids blind spots where live density looks acceptable but tombstone pressure degrades operational behavior.
+
+### Hash complexity
+
+Hashing cost is `O(k)` where `k` is key length (`String`).
+Table operations are average `O(1)` after hashing, but very long keys can dominate end-to-end cost.
+
+### ASCII layout
+
+```text
+mBuckets (Long, size = power-of-two)
+
+[0] ->  5  ----+
+[1] -> -1      |
+[2] -> 12 --+  |
+[3] ->  9 -|---+
+...          |    
+
+mEntries (Entry UDT array)
+
+idx  state   key         hash    next
+---  -----   ----------  ------  ----
+ 5   Live    "SKU00017"  48123    3
+ 3   Live    "SKU10200"  12877   -1
+ 9   Live    "SKU90001"  77821   -1
+12   Live    "SKU33010"  66310    4
+ 4   Tomb    ""              0    -1
+
+Traversal example:
+- bucket 0 head = 5
+- entry 5 -> next 3 -> next -1
+```
+
+## Public API reference
+
+### Add
+
+**Signature**
+
+```vb
+Public Sub Add(ByVal key As Variant, ByVal value As Variant)
+```
+
+**Behavior**
+
+- Inserts a new key/value pair.
+- Fails if the key already exists.
+
+**Errors**
+
+- `Err 5` for invalid key type.
+- `Err 457` for duplicate key.
+
+**Complexity**
+
+- Average `O(1)` table operation.
+- Includes hashing cost `O(k)`, where `k` is key length.
+
+**Notes**
+
+- Key must be a `String` at runtime (binary semantics).
+- Value is stored as `Variant` without key coercion.
+
+### SetValue
+
+**Signature**
+
+```vb
+Public Sub SetValue(ByVal key As Variant, ByVal value As Variant)
+```
+
+**Behavior**
+
+- Upserts a key/value pair.
+- Inserts when key is missing; overwrites when key exists.
+
+**Errors**
+
+- `Err 5` for invalid key type.
+
+**Complexity**
+
+- Average `O(1)` table operation.
+- Includes hashing cost `O(k)`, where `k` is key length.
+
+**Notes**
+
+- Key must be a `String` at runtime.
+- Overwrite preserves key identity and updates stored value.
+
+### Exists
+
+**Signature**
+
+```vb
+Public Function Exists(ByVal key As Variant) As Boolean
+```
+
+**Behavior**
+
+- Returns `True` if key is present in live entries; otherwise `False`.
+
+**Errors**
+
+- `Err 5` for invalid key type.
+
+**Complexity**
+
+- Average `O(1)` table operation.
+- Includes hashing cost `O(k)`, where `k` is key length.
+
+**Notes**
+
+- Validates key type before lookup.
+- Uses binary key semantics.
+
+### Item
+
+**Signature**
+
+```vb
+Public Function Item(ByVal key As Variant) As Variant
+```
+
+**Behavior**
+
+- Returns the value bound to the specified key.
+
+**Errors**
+
+- `Err 5` for invalid key type.
+- `Err 5` for missing key.
+
+**Complexity**
+
+- Average `O(1)` table operation.
+- Includes hashing cost `O(k)`, where `k` is key length.
+
+**Notes**
+
+- Missing-key access is explicit error, not fallback.
+- Returned value is a `Variant` snapshot of stored payload.
+
+### Remove
+
+**Signature**
+
+```vb
+Public Sub Remove(ByVal key As Variant)
+```
+
+**Behavior**
+
+- Removes the key from active lookup path.
+
+**Errors**
+
+- `Err 5` for invalid key type.
+- `Err 5` for missing key.
+
+**Complexity**
+
+- Average `O(1)` table operation.
+- Includes hashing cost `O(k)`, where `k` is key length.
+
+**Notes**
+
+- Removal updates internal state and may trigger maintenance.
+- Semantics are explicit: missing key is an error.
+
+### Clear
+
+**Signature**
+
+```vb
+Public Sub Clear()
+```
+
+**Behavior**
+
+- Resets the map to an empty default state.
+
+**Errors**
+
+- No explicit runtime error is raised by contract.
+
+**Complexity**
+
+- `O(capacity)` due to array reset.
+
+**Notes**
+
+- Clears all keys, values, and counters.
+
+### Keys
+
+**Signature**
+
+```vb
+Public Function Keys() As Variant
+```
+
+**Behavior**
+
+- Returns a snapshot array containing live keys.
+
+**Errors**
+
+- No explicit runtime error is raised by contract.
+
+**Complexity**
+
+- `O(n)` over used entry region.
+
+**Notes**
+
+- Returns a 0-based array.
+- Order reflects insertion order but is not contractual.
+- Returns `Array()` when empty.
+
+### Items
+
+**Signature**
+
+```vb
+Public Function Items() As Variant
+```
+
+**Behavior**
+
+- Returns a snapshot array containing live values.
+
+**Errors**
+
+- No explicit runtime error is raised by contract.
+
+**Complexity**
+
+- `O(n)` over used entry region.
+
+**Notes**
+
+- Returns a 0-based array.
+- Order reflects insertion order but is not contractual.
+- Returns `Array()` when empty.
+
+### TryGet
+
+**Signature**
+
+```vb
+Public Function TryGet(ByVal key As Variant, ByRef outValue As Variant) As Boolean
+```
+
+**Behavior**
+
+- Attempts read by key without raising on missing key.
+- Returns `True` and sets `outValue` when found; otherwise returns `False`.
+
+**Errors**
+
+- `Err 5` for invalid key type.
+
+**Complexity**
+
+- Average `O(1)` table operation.
+- Includes hashing cost `O(k)`, where `k` is key length.
+
+**Notes**
+
+- On missing key, `outValue` is cleared to `Empty`.
+
+### Count
+
+**Signature**
+
+```vb
+Public Property Get Count() As Long
+```
+
+**Behavior**
+
+- Returns number of live entries.
+
+**Errors**
+
+- No explicit runtime error is raised by contract.
+
+**Complexity**
+
+- `O(1)`.
+
+**Notes**
+
+- Excludes tombstone slots.
+
+### Capacity
+
+**Signature**
+
+```vb
+Public Property Get Capacity() As Long
+```
+
+**Behavior**
+
+- Returns current bucket capacity.
+
+**Errors**
+
+- No explicit runtime error is raised by contract.
+
+**Complexity**
+
+- `O(1)`.
+
+**Notes**
+
+- Capacity is managed internally and remains power-of-two.
+
+### LiveLoadFactor
+
+**Signature**
+
+```vb
+Public Property Get LiveLoadFactor() As Double
+```
+
+**Behavior**
+
+- Returns live density (`liveCount / bucketCount`).
+
+**Errors**
+
+- No explicit runtime error is raised by contract.
+
+**Complexity**
+
+- `O(1)`.
+
+**Notes**
+
+- Returns `0` when capacity is zero.
+
+### UsedLoadFactor
+
+**Signature**
+
+```vb
+Public Property Get UsedLoadFactor() As Double
+```
+
+**Behavior**
+
+- Returns used density (`usedCount / bucketCount`).
+
+**Errors**
+
+- No explicit runtime error is raised by contract.
+
+**Complexity**
+
+- `O(1)`.
+
+**Notes**
+
+- Used count includes live plus historical tombstone region.
+
+### TombstoneRatio
+
+**Signature**
+
+```vb
+Public Property Get TombstoneRatio() As Double
+```
+
+**Behavior**
+
+- Returns tombstone proportion inside the used region.
+
+**Errors**
+
+- No explicit runtime error is raised by contract.
+
+**Complexity**
+
+- `O(1)`.
+
+**Notes**
+
+- Returns `0` when used region is empty.
+
+### API Contract Summary
+
+- Keys are validated at runtime and must contain a String value (binary semantics).
+Passing any non-String key raises Err 5.
+- No implicit coercion of keys.
+- Duplicate insert via Add raises Err 457.
+- Missing key via Item/Remove raises Err 5.
+- Hashing cost scales with key length.
+- Keys()/Items() return 0-based snapshot arrays.
+- Order of snapshots reflects insertion order but is not contractual.
+>>>>>>> da4b77c579d3393722f5f97ea5b921b3acdd3833
 
 ## Error model and guarantees
 
@@ -554,7 +1070,11 @@ These guarantees assume standard VBA single-thread execution and non-adversarial
 - No cryptographic guarantees for hash behavior or collision properties.
 - No thread safety guarantee for concurrent mutation/access.
 - No compatibility guarantee for VBA 32-bit runtimes.
+<<<<<<< HEAD
 - No adversarial collision resistance guarantee against crafted key distributions.
+=======
+- No adversarial collision resistance guarantee against crafted key distributions.
+>>>>>>> da4b77c579d3393722f5f97ea5b921b3acdd3833
 
 ## Performance characteristics
 
@@ -589,7 +1109,11 @@ Benchmark outcomes are environment-dependent. CPU class, memory bandwidth/pressu
 - Account for memory pressure in large runs; paging or allocator pressure can shift outcomes independently of hash-map logic.
 - Keep benchmark shape consistent (insert/lookup/remove mix), since churn profile materially changes tombstone dynamics and cleanup frequency.
 - Interpret results in VBA’s single-thread execution model; no concurrent execution hides or amortizes hotspot costs.
+<<<<<<< HEAD
 - Validate in the target Office/VBA version, because runtime differences across builds can affect relative trends.
+=======
+- Validate in the target Office/VBA version, because runtime differences across builds can affect relative trends.
+>>>>>>> da4b77c579d3393722f5f97ea5b921b3acdd3833
 
 ## Installation and usage
 
@@ -653,7 +1177,11 @@ Typical flow:
 3. Execute the module entry procedure (for example, benchmark runner or stress runner).
 4. Review `Debug.Print` output and compare results across target machines/Office builds.
 
+<<<<<<< HEAD
 For reproducible interpretation, run tests in the same Office version, workbook profile, and memory conditions expected in production.
+=======
+For reproducible interpretation, run tests in the same Office version, workbook profile, and memory conditions expected in production.
+>>>>>>> da4b77c579d3393722f5f97ea5b921b3acdd3833
 
 ## Versioning and compatibility policy
 
@@ -702,7 +1230,11 @@ Hash algorithm details are treated as implementation internals unless explicitly
 
 ### 64-bit scope policy
 
+<<<<<<< HEAD
 Compatibility policy is explicitly scoped to **VBA 64-bit** targets. No compatibility commitment is made for VBA 32-bit runtimes. Any future broadening of runtime support would be documented as a separate policy decision with explicit versioning notes.
+=======
+Compatibility policy is explicitly scoped to **VBA 64-bit** targets. No compatibility commitment is made for VBA 32-bit runtimes. Any future broadening of runtime support would be documented as a separate policy decision with explicit versioning notes.
+>>>>>>> da4b77c579d3393722f5f97ea5b921b3acdd3833
 
 ## Limitations
 
@@ -722,4 +1254,8 @@ Snapshot accessors (`Keys()` / `Items()`) allocate fresh arrays on each call. Th
 
 Execution assumes VBA’s single-thread model. No concurrent safety guarantees are provided for shared mutable access. The design also provides no persistence layer (no on-disk state, journaling, or recovery semantics); data lifetime is in-memory and process-scoped.
 
+<<<<<<< HEAD
 Remove operations do not perform incremental full compaction on each call. Instead, removed entries transition through tombstone accounting until cleanup criteria are met. This avoids per-remove heavy maintenance but allows temporary tombstone accumulation by design.
+=======
+Remove operations do not perform incremental full compaction on each call. Instead, removed entries transition through tombstone accounting until cleanup criteria are met. This avoids per-remove heavy maintenance but allows temporary tombstone accumulation by design.
+>>>>>>> da4b77c579d3393722f5f97ea5b921b3acdd3833
