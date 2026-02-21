@@ -1,0 +1,21 @@
+# Windows
+Thumbs.db
+Desktop.ini
+
+# Office temporary files
+~$*.xls*
+~$*.doc*
+~$*.ppt*
+
+# VBA binary artifacts
+*.frx
+
+# Backup files
+*.bak
+*.tmp
+
+# VS Code
+.vscode/
+
+# OS metadata
+.DS_Store
