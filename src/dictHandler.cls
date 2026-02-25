@@ -798,5 +798,3 @@ End Sub
 '''
 ''' Thread safety: Not thread-safe (VBA single-thread context)
 ''' =============================================================
-
-
