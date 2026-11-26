@@ -1,633 +1,519 @@
-# Practical integration examples
+# End-to-End Production Examples (`VBA-ZeroCOM-Core`)
 
-## Example 1 — In-memory indexing for large worksheet joins
+This guide provides complete, compilable production patterns demonstrating how [`dictHandler.cls`](API_DictHandler.md), [`FileHandler.bas`](API_FileHandler.md), and [`NetHandler.bas`](API_NetHandler.md) operate together in high-volume, Zero-COM VBA pipelines.
 
-When two worksheets need to be joined by a key (for example, `SKU`, `CustomerID`, or `OrderID`), a nested-loop approach becomes expensive at large row counts. If each row in sheet B scans all rows in sheet A, the amount of work grows quadratically.
+All worksheet examples enforce:
+* **100% In-Memory Array Processing:** Zero cell-by-cell (`Range.Cells` / `Offset`) iteration; ranges are captured once via `.Value2` into 2D `Variant` arrays and written back in a single block operation.
+* **Explicit Workbook Context:** Procedures accept an explicit `targetWb As Workbook` parameter (defaulting safely to `ActiveWorkbook`) so they execute identically inside standalone `.xlsm` workbooks or compiled `.xlam` add-ins without `ThisWorkbook` sheet-lookup failures.
+* **Deterministic Environment & RAM Cleanup:** Excel calculation/screen states and sensitive `BSTR` buffers are always restored or scrubbed inside guaranteed `Cleanup:` blocks.
 
-A more scalable pattern is to read both sheets into `Variant` arrays, build an in-memory index from the first dataset using `dictHandler`, and then probe that index for each row in the second dataset using `TryGet`. This avoids repeated worksheet access during the join and keeps lookup logic explicit.
+---
 
-This pattern is appropriate here because `dictHandler` provides String-key lookups and supports a `TryGet` flow that avoids raising an error when a key is missing.
+## Index
 
-### Complete VBA example
+1. [**In-Memory Hash Join (`Orders` $\bowtie$ `Products`)**](#example-1--in-memory-hash-join-orders--products) — `dictHandler` ($O(n + m)$ lookup enrichment)
+2. [**Order-Preserving Deduplication**](#example-2--order-preserving-2d-dataset-deduplication) — `dictHandler` (single-pass duplicate filtering)
+3. [**Single-Pass Multi-Metric Aggregation (`GROUP BY`)**](#example-3--single-pass-multi-metric-aggregation-group-by) — `dictHandler` (index-mapped accumulators without array re-boxing)
+4. [**Unicode Batch CSV Consolidation on Synced OneDrive Paths**](#example-4--unicode-batch-csv-consolidation-on-onedrive-paths) — `FileHandler` (`ResolveLocalPathIO` + `ListFilesIO` + `StreamReadUTF8IO` + `StreamWriteUTF8IO`)
+5. [**Authenticated REST Pipeline & Binary Multipart Upload**](#example-5--authenticated-rest-pipeline--binary-multipart-upload) — `NetHandler` + `dictHandler` + `FileHandler` (Bearer auth, LUT URL encoding, multipart upload, and `SecureWipeString`)
+
+---
+
+## Example 1 — In-Memory Hash Join (`Orders` $\bowtie$ `Products`)
+
+### Scenario
+Enrich an `Orders` worksheet (`OrderID | SKU | Qty`) with `ProductName` and `UnitPrice` from a `Products` master table (`SKU | ProductName | UnitPrice`) and compute `LineTotal`, avoiding slow `VLOOKUP`/`XLOOKUP` recalculation chains across $>100\text{k}$ rows.
+
+### Implementation
 
 ```vb
 Option Explicit
 
-' Example scenario:
-' - Sheet "Products" contains a master list by SKU
-' - Sheet "Orders" contains transaction rows that need product attributes
-'
-' Products layout (starting row 2):
-'   A = SKU
-'   B = ProductName
-'   C = UnitPrice
-'
-' Orders layout (starting row 2):
-'   A = OrderID
-'   B = SKU
-'   C = Qty
-'
-' Output written to Orders columns D:F:
-'   D = ProductName (matched)
-'   E = UnitPrice (matched)
-'   F = JoinStatus ("MATCH" / "NOT_FOUND" / "BLANK_SKU" / "ERROR_SKU")
+Public Sub JoinOrdersToProducts_BySku(Optional ByVal targetWb As Workbook = Nothing)
+    Dim prevScreen As Boolean
+    Dim prevCalc As XlCalculation
+    Dim prevAlerts As Boolean
+    Dim errNum As Long
+    Dim errDesc As String
 
-Public Sub JoinOrdersToProducts_BySku()
+    prevScreen = Application.ScreenUpdating
+    prevCalc = Application.Calculation
+    prevAlerts = Application.DisplayAlerts
+
+    On Error GoTo EH
+
+    If targetWb Is Nothing Then Set targetWb = ActiveWorkbook
+    If targetWb Is Nothing Then Exit Sub
+
+    Application.ScreenUpdating = False
+    Application.Calculation = xlCalculationManual
+    Application.DisplayAlerts = False
+
     Dim wsProducts As Worksheet
     Dim wsOrders As Worksheet
+    Set wsProducts = targetWb.Worksheets("Products")
+    Set wsOrders = targetWb.Worksheets("Orders")
 
-    Dim prevScreenUpdating As Boolean
-    Dim prevCalculation As XlCalculation
+    Dim lastProdRow As Long
+    Dim lastOrderRow As Long
+    lastProdRow = wsProducts.Cells(wsProducts.Rows.Count, 1).End(xlUp).Row
+    lastOrderRow = wsOrders.Cells(wsOrders.Rows.Count, 1).End(xlUp).Row
+    If lastProdRow < 2 Or lastOrderRow < 2 Then GoTo Cleanup
 
-    Dim errNumber As Long
-    Dim errSource As String
-    Dim errDescription As String
-
-    Dim lastRowProducts As Long
-    Dim lastRowOrders As Long
-
-    Dim arrProducts As Variant
+    ' 1. Capture both tables into 2D RAM arrays (1-based)
+    Dim arrProd As Variant
     Dim arrOrders As Variant
-    Dim arrOutput As Variant
+    arrProd = wsProducts.Range(wsProducts.Cells(1, 1), wsProducts.Cells(lastProdRow, 3)).Value2
+    arrOrders = wsOrders.Range(wsOrders.Cells(1, 1), wsOrders.Cells(lastOrderRow, 3)).Value2
 
-    Dim productIndex As dictHandler
-
+    ' 2. Build SKU -> Product row index hash map in O(n)
+    Dim skuIndex As New dictHandler
     Dim r As Long
-    Dim productSku As String
-    Dim lookupSku As String
+    Dim skuKey As String
 
-    Dim productRowIndex As Long
-    Dim matchedProductRow As Long
+    For r = 2 To UBound(arrProd, 1)
+        skuKey = UCase$(Trim$(CStr(arrProd(r, 1))))
+        If Len(skuKey) > 0 Then
+            skuIndex.SetValue skuKey, r
+        End If
+    Next r
 
-    Dim hitValue As Variant
-    Dim rawSku As Variant
+    ' 3. Probe hash map in O(m) using non-throwing TryGet
+    Dim arrOut() As Variant
+    Dim prodRowVar As Variant
+    Dim prodRow As Long
+    Dim unitPrice As Double
+    Dim qty As Double
 
-    prevScreenUpdating = Application.ScreenUpdating
-    prevCalculation = Application.Calculation
+    ReDim arrOut(1 To UBound(arrOrders, 1), 1 To 3)
+    arrOut(1, 1) = "ProductName"
+    arrOut(1, 2) = "UnitPrice"
+    arrOut(1, 3) = "LineTotal"
+
+    For r = 2 To UBound(arrOrders, 1)
+        skuKey = UCase$(Trim$(CStr(arrOrders(r, 2))))
+        If Len(skuKey) > 0 And skuIndex.TryGet(skuKey, prodRowVar) Then
+            prodRow = CLng(prodRowVar)
+            unitPrice = Val(arrProd(prodRow, 3))
+            qty = Val(arrOrders(r, 3))
+
+            arrOut(r, 1) = arrProd(prodRow, 2)
+            arrOut(r, 2) = unitPrice
+            arrOut(r, 3) = qty * unitPrice
+        Else
+            arrOut(r, 1) = "UNMATCHED_SKU"
+            arrOut(r, 2) = Empty
+            arrOut(r, 3) = Empty
+        End If
+    Next r
+
+    ' 4. Single-block writeback to columns D:F
+    wsOrders.Cells(1, 4).Resize(UBound(arrOut, 1), 3).Value2 = arrOut
+
+Cleanup:
+    Application.DisplayAlerts = prevAlerts
+    Application.Calculation = prevCalc
+    Application.ScreenUpdating = prevScreen
+    If errNum <> 0 Then
+        Err.Raise errNum, "JoinOrdersToProducts_BySku", errDesc
+    End If
+    Exit Sub
+
+EH:
+    errNum = Err.Number
+    errDesc = Err.Description
+    Resume Cleanup
+End Sub
+```
+
+### Engineering Notes
+* **Complexity:** $O(n + m)$ average time, where $n$ is `Products` row count and $m$ is `Orders` row count, versus $O(n \times m)$ for unsorted linear scans.
+* **Memory:** Storing the integer row index `r` inside `skuIndex` instead of duplicating row sub-arrays keeps dictionary payload overhead minimal (`16` bytes per `Variant` slot).
+* **When to Avoid:** If `Products` has duplicate SKUs requiring one-to-many cartesian expansion, store a collection of row indices or pre-aggregate `Products` first.
+
+---
+
+## Example 2 — Order-Preserving 2D Dataset Deduplication
+
+### Scenario
+Filter a raw staging sheet (`RawImport`) down to unique records based on a composite key (`Brand | Reference`), preserving the exact first-seen row order and writing the compacted dataset to `CleanImport`.
+
+### Implementation
+
+```vb
+Option Explicit
+
+Public Sub DeduplicateCompositeKey( _
+    ByVal wsSource As Worksheet, _
+    ByVal wsDest As Worksheet, _
+    ByVal colKeyA As Long, _
+    ByVal colKeyB As Long)
+
+    Dim prevScreen As Boolean
+    Dim prevCalc As XlCalculation
+    Dim errNum As Long
+    Dim errDesc As String
+
+    prevScreen = Application.ScreenUpdating
+    prevCalc = Application.Calculation
+
+    On Error GoTo EH
 
     Application.ScreenUpdating = False
     Application.Calculation = xlCalculationManual
 
-    On Error GoTo CleanExit
-
-    Set wsProducts = ThisWorkbook.Worksheets("Products")
-    Set wsOrders = ThisWorkbook.Worksheets("Orders")
-
-    lastRowProducts = wsProducts.Cells(wsProducts.Rows.Count, "A").End(xlUp).Row
-    lastRowOrders = wsOrders.Cells(wsOrders.Rows.Count, "B").End(xlUp).Row
-
-    ' Nothing to do if either dataset has no data rows.
-    If lastRowProducts < 2 Or lastRowOrders < 2 Then GoTo CleanExit
-
-    ' Read worksheet ranges into memory (single read per dataset).
-    arrProducts = wsProducts.Range("A2:C" & lastRowProducts).Value2
-    arrOrders = wsOrders.Range("A2:C" & lastRowOrders).Value2
-
-    Set productIndex = New dictHandler
-
-    ' Build index from Products:
-    ' Key   = SKU (String)
-    ' Value = row index in arrProducts (Long stored as Variant)
-    '
-    ' SetValue is used so duplicate SKUs are handled deterministically
-    ' (later row overwrites earlier row).
-    For r = 1 To UBound(arrProducts, 1)
-        rawSku = arrProducts(r, 1)
-
-        If IsError(rawSku) Then
-            productSku = vbNullString
-        Else
-            productSku = CStr(rawSku)
-        End If
-
-        If Len(productSku) > 0 Then
-            productRowIndex = r
-            productIndex.SetValue productSku, productRowIndex
-        End If
-    Next r
-
-    ' Prepare output array for Orders rows, columns D:F (3 columns).
-    ReDim arrOutput(1 To UBound(arrOrders, 1), 1 To 3)
-
-    For r = 1 To UBound(arrOrders, 1)
-        rawSku = arrOrders(r, 2)  ' Orders column B = SKU
-
-        If IsError(rawSku) Then
-            arrOutput(r, 1) = vbNullString
-            arrOutput(r, 2) = Empty
-            arrOutput(r, 3) = "ERROR_SKU"
-        Else
-            lookupSku = CStr(rawSku)
-
-            If Len(lookupSku) = 0 Then
-                arrOutput(r, 1) = vbNullString
-                arrOutput(r, 2) = Empty
-                arrOutput(r, 3) = "BLANK_SKU"
-            ElseIf productIndex.TryGet(lookupSku, hitValue) Then
-                ' hitValue contains the row index stored in productIndex.
-                matchedProductRow = CLng(hitValue)
-
-                arrOutput(r, 1) = arrProducts(matchedProductRow, 2) ' ProductName
-                arrOutput(r, 2) = arrProducts(matchedProductRow, 3) ' UnitPrice
-                arrOutput(r, 3) = "MATCH"
-            Else
-                arrOutput(r, 1) = vbNullString
-                arrOutput(r, 2) = Empty
-                arrOutput(r, 3) = "NOT_FOUND"
-            End If
-        End If
-    Next r
-
-    ' Write results back in one batch to Orders!D2:F...
-    wsOrders.Range("D2").Resize(UBound(arrOutput, 1), UBound(arrOutput, 2)).Value2 = arrOutput
-
-CleanExit:
-    If Err.Number <> 0 Then
-        errNumber = Err.Number
-        errSource = Err.Source
-        errDescription = Err.Description
-    End If
-
-    Application.ScreenUpdating = prevScreenUpdating
-    Application.Calculation = prevCalculation
-
-    If errNumber <> 0 Then
-        Err.Raise errNumber, errSource, errDescription
-    End If
-End Sub
-```
-
-### Complexity discussion
-
-A naive nested-loop join compares every order row against every product row, which is approximately `O(n * m)`. If both worksheets are large (for example, 200k+ rows each), that cost grows quickly.
-
-The indexed approach separates the work into two main passes:
-
-1. Build index from dataset A: `O(n)`
-2. Probe index for dataset B: `O(m)`
-
-The expected join behavior is therefore `O(n) + O(m)`, plus hashing work for each insert/lookup. Because the keys are Strings, hashing is `O(k)`, where `k` is key length. Very long keys can increase total cost even when row counts stay the same.
-
-The trade-off is memory usage: both datasets and the index coexist in memory during processing. This is usually acceptable when avoiding quadratic scans is more important than minimizing memory consumption.
-
-### When to avoid this pattern
-
-Use a simpler approach when the indexing overhead is not justified:
-
-1. Small datasets, where straightforward code is easier to read and maintain.
-2. Non-String join keys if they are not normalized or encoded to String first.
-3. Extremely long keys, where hashing cost and key storage size become a significant part of runtime.
-
-## Example 2 — High-volume grouping and aggregation
-
-For large transaction datasets, repeated rescans (for example, counting and summing per customer by searching the full dataset for each `CustomerID`) become expensive quickly. A more efficient approach is to process the rows once and maintain an in-memory aggregation table keyed by customer identifier.
-
-In this pattern, `dictHandler` is used as the aggregation structure. Each key is a `CustomerID` (`String`), and each value is a small accumulator stored as a 2-element `Variant` array:
-
-- element `0` = transaction count (`Long`)
-- element `1` = total amount (`Double`)
-
-`SetValue` provides the upsert behavior for both new and existing customers, and `TryGet` allows safe reads when a customer has not been seen yet.
-
-### Complete VBA example
-
-```vb
-Option Explicit
-
-' Simulated input schema (2D Variant array):
-'   Column 1 = CustomerID (String)
-'   Column 2 = Amount (Double)
-'
-' This example avoids worksheet objects and uses in-memory arrays only.
-' It is suitable for large datasets (e.g., 300k+ rows) where a single-pass
-' aggregation is preferable to repeated scans.
-
-Public Sub AggregateTransactionsByCustomer()
-    Const ROW_COUNT As Long = 300000
-    Const CUSTOMER_POOL As Long = 50000
-
-    Dim arrTransactions() As Variant
-    Dim customerAgg As dictHandler
-    Dim keys As Variant
-    Dim arrSummary() As Variant
-
-    Dim r As Long
-    Dim summaryRow As Long
-
-    Dim customerId As String
-    Dim rawCustomerId As Variant
-    Dim rawAmount As Variant
-    Dim amountValue As Double
-
-    Dim hitValue As Variant
-    Dim acc As Variant
-
-    ' Build a simulated dataset in memory.
-    ' In production code, this array could come from a file parser,
-    ' API response normalization, or an Excel range read.
-    BuildSimulatedTransactions arrTransactions, ROW_COUNT, CUSTOMER_POOL
-
-    Set customerAgg = New dictHandler
-
-    ' Single-pass aggregation:
-    ' - TryGet current accumulator for customer
-    ' - Update count and sum if present
-    ' - Otherwise initialize accumulator
-    For r = 1 To UBound(arrTransactions, 1)
-        rawCustomerId = arrTransactions(r, 1)
-        rawAmount = arrTransactions(r, 2)
-
-        ' Defensive validation for Variant inputs.
-        If IsError(rawCustomerId) Then GoTo NextRow
-        If IsError(rawAmount) Then GoTo NextRow
-        If IsNull(rawCustomerId) Then GoTo NextRow
-        If IsNull(rawAmount) Then GoTo NextRow
-
-        customerId = CStr(rawCustomerId)
-        If Len(customerId) = 0 Then GoTo NextRow
-
-        amountValue = CDbl(rawAmount)
-
-        If customerAgg.TryGet(customerId, hitValue) Then
-            ' hitValue contains a 2-element Variant array:
-            '   (0) Count As Long
-            '   (1) Sum As Double
-            acc = hitValue
-            acc(0) = CLng(acc(0)) + 1
-            acc(1) = CDbl(acc(1)) + amountValue
-            customerAgg.SetValue customerId, acc
-        Else
-            acc = Array(1&, amountValue)
-            customerAgg.SetValue customerId, acc
-        End If
-
-NextRow:
-    Next r
-
-    ' Materialize results into a dense 2D array for downstream use.
-    ' Columns:
-    '   1 = CustomerID
-    '   2 = TransactionCount
-    '   3 = TotalAmount
-    keys = customerAgg.Keys
-
-    If customerAgg.Count = 0 Then
-        Debug.Print "No valid transactions to aggregate."
-        Exit Sub
-    End If
-
-    ReDim arrSummary(1 To customerAgg.Count, 1 To 3)
-
-    For r = LBound(keys) To UBound(keys)
-        summaryRow = summaryRow + 1
-
-        customerId = CStr(keys(r))
-        If customerAgg.TryGet(customerId, hitValue) Then
-            acc = hitValue
-
-            arrSummary(summaryRow, 1) = customerId
-            arrSummary(summaryRow, 2) = CLng(acc(0))
-            arrSummary(summaryRow, 3) = CDbl(acc(1))
-        End If
-    Next r
-
-    ' Example output: print a few rows to the Immediate Window.
-    Debug.Print "Unique customers:"; customerAgg.Count
-    PrintSummaryPreview arrSummary, 10
-End Sub
-
-Private Sub BuildSimulatedTransactions(ByRef arrTransactions() As Variant, _
-                                       ByVal rowCount As Long, _
-                                       ByVal customerPool As Long)
-    Dim r As Long
-    Dim customerNumber As Long
-    Dim amountValue As Double
-
-    ReDim arrTransactions(1 To rowCount, 1 To 2)
-
-    For r = 1 To rowCount
-        ' Reuse customer IDs so grouping produces repeated keys.
-        customerNumber = ((r - 1) Mod customerPool) + 1
-
-        ' CustomerID (String)
-        arrTransactions(r, 1) = "CUST-" & Format$(customerNumber, "000000")
-
-        ' Amount (Double), deterministic sample values.
-        amountValue = CDbl((r Mod 97) + 1) * 1.25
-        arrTransactions(r, 2) = amountValue
-    Next r
-End Sub
-
-Private Sub PrintSummaryPreview(ByRef arrSummary() As Variant, ByVal maxRows As Long)
-    Dim r As Long
     Dim lastRow As Long
+    Dim lastCol As Long
+    lastRow = wsSource.Cells(wsSource.Rows.Count, colKeyA).End(xlUp).Row
+    lastCol = wsSource.Cells(1, wsSource.Columns.Count).End(xlToLeft).Column
+    If lastRow < 2 Or lastCol < 1 Then GoTo Cleanup
 
-    lastRow = UBound(arrSummary, 1)
-    If maxRows < lastRow Then lastRow = maxRows
+    Dim srcData As Variant
+    srcData = wsSource.Range(wsSource.Cells(1, 1), wsSource.Cells(lastRow, lastCol)).Value2
 
-    Debug.Print "CustomerID", "TxnCount", "TotalAmount"
+    Dim seenKeys As New dictHandler
+    Dim keepRows() As Long
+    Dim keepCount As Long
+    Dim r As Long
+    Dim c As Long
+    Dim compositeKey As String
 
-    For r = 1 To lastRow
-        Debug.Print _
-            CStr(arrSummary(r, 1)), _
-            CLng(arrSummary(r, 2)), _
-            CDbl(arrSummary(r, 3))
+    ReDim keepRows(1 To lastRow)
+    keepCount = 1
+    keepRows(1) = 1 ' Always retain header row
+
+    For r = 2 To lastRow
+        compositeKey = UCase$(Trim$(CStr(srcData(r, colKeyA)))) & "|" & _
+                       UCase$(Trim$(CStr(srcData(r, colKeyB))))
+
+        If compositeKey <> "|" Then
+            If Not seenKeys.Exists(compositeKey) Then
+                seenKeys.Add compositeKey, True
+                keepCount = keepCount + 1
+                keepRows(keepCount) = r
+            End If
+        End If
     Next r
+
+    ' Materialize compacted 2D output matrix sized strictly to unique rows
+    Dim outData() As Variant
+    Dim srcRow As Long
+    ReDim outData(1 To keepCount, 1 To lastCol)
+
+    For r = 1 To keepCount
+        srcRow = keepRows(r)
+        For c = 1 To lastCol
+            outData(r, c) = srcData(srcRow, c)
+        Next c
+    Next r
+
+    wsDest.Cells.ClearContents
+    wsDest.Cells(1, 1).Resize(keepCount, lastCol).Value2 = outData
+
+Cleanup:
+    Application.Calculation = prevCalc
+    Application.ScreenUpdating = prevScreen
+    If errNum <> 0 Then
+        Err.Raise errNum, "DeduplicateCompositeKey", errDesc
+    End If
+    Exit Sub
+
+EH:
+    errNum = Err.Number
+    errDesc = Err.Description
+    Resume Cleanup
 End Sub
 ```
 
-### Complexity discussion
+### Engineering Notes
+* **Complexity:** $O(n \times c)$ time where $n$ is input rows and $c$ is column count; $O(u)$ hash map entries where $u \le n$ is unique key count.
+* **Delimiter Safety:** Always join multi-column keys with an unambiguous separator (`"|"` or `vbNullChar`) so `("AB", "C")` never collides with `("A", "BC")`.
 
-A repeated-scan approach often looks like: for each customer, scan all rows to count and sum matching records. If there are many distinct customers, total work can approach `O(n * u)`, where `n` is row count and `u` is the number of unique customers.
+---
 
-The in-memory aggregation pattern processes each row once, so the main pass is expected `O(n)`, with hashing work on each insert/lookup. Because keys are Strings, hashing cost is `O(k)` per operation, where `k` is the `CustomerID` length.
+## Example 3 — Single-Pass Multi-Metric Aggregation (`GROUP BY`)
 
-Producing the final summary array adds another pass over the unique keys, `O(u)`. The overall pattern is therefore expected `O(n) + O(u)`, rather than repeated rescans of the original dataset.
+### Scenario
+Aggregate transaction rows (`Category | Units | NetAmount`) to compute `OrderCount`, `TotalUnits`, and `TotalRevenue` per category in a single pass.
 
-### Memory considerations
+### Architectural Optimization
+Storing a small `Variant()` array inside a dictionary for every group forces VBA to copy the array out and back on every update. Instead, map each `Category` key to its **row slot index** inside a preallocated 2D output buffer (`aggOut`) and mutate accumulators directly in place.
 
-This pattern trades memory for reduced CPU work. The transaction array remains in memory while the aggregation dictionary grows with one entry per unique customer. Each entry stores the key and a small accumulator value (count and sum).
-
-For very large inputs, memory use is driven by:
-
-1. Total number of rows in the source array.
-2. Number of unique customers.
-3. Average key length (`CustomerID` size).
-
-If memory pressure is a concern, a common adjustment is to process the source in chunks and merge partial aggregates into the same `dictHandler` instance.
-
-### When to avoid this pattern
-
-Use a simpler approach when this structure is not a good fit:
-
-1. Small datasets, where a straightforward loop with minimal abstraction is easier to maintain.
-2. Non-String grouping keys that are not normalized to String before insertion.
-3. Extremely long keys, where hashing and key storage overhead become significant.
-4. Cases requiring guaranteed or sorted grouping output during accumulation, because `Keys()`/`Items()` may reflect insertion order in current behavior but that order is not contractual.
-
-## Example 3 — Rule-based classification using reference lookup
-
-A common data-preparation task is to normalize free-form or source-specific categories using a maintained reference table. At large row counts, repeatedly scanning the reference dataset for each input row is inefficient. A better approach is to build a lookup index once and then classify the main dataset in a single pass.
-
-In this example, the reference dataset maps `RawCategory` to a normalized category and a risk flag. `dictHandler` is used as the in-memory lookup table:
-
-- key = `RawCategory` (`String`)
-- value = 2-element `Variant` array:
-  - element `0` = `NormalizedCategory` (`String`)
-  - element `1` = `RiskFlag` (`Boolean`)
-
-The main dataset is then processed row by row. If a lookup exists, the normalized values are applied. If not, the row is marked as `UNCLASSIFIED`.
-
-### Complete VBA example
+### Implementation
 
 ```vb
 Option Explicit
 
-' Main dataset schema (2D Variant array):
-'   Col 1 = ProductCode (String)
-'   Col 2 = RawCategory (String)
-'   Col 3 = Price (Double)
-'
-' Reference dataset schema (2D Variant array):
-'   Col 1 = RawCategory (String)
-'   Col 2 = NormalizedCategory (String)
-'   Col 3 = RiskFlag (Boolean)
-'
-' Enriched output schema (2D Variant array):
-'   Col 1 = ProductCode
-'   Col 2 = RawCategory
-'   Col 3 = Price
-'   Col 4 = NormalizedCategory
-'   Col 5 = RiskFlag
-'   Col 6 = ClassificationStatus
+Public Function AggregateByCategoryInMemory(ByRef txData As Variant) As Variant
+    ' Expects 1-based 2D array txData(1 To N, 1 To 3):
+    '   Col 1: Category | Col 2: Units | Col 3: NetAmount
+    ' Returns 1-based 2D summary array with headers in row 1.
 
-Public Sub ClassifyProductsByReferenceLookup()
-    Const MAIN_ROW_COUNT As Long = 200000
-    Const REF_ROW_COUNT As Long = 120
-
-    Dim arrMain() As Variant
-    Dim arrReference() As Variant
-    Dim arrOutput() As Variant
-
-    Dim categoryIndex As dictHandler
-
+    Dim rowIndexMap As New dictHandler
+    Dim maxGroups As Long
     Dim r As Long
-    Dim refValue As Variant
-    Dim refPayload As Variant
+    Dim groupCount As Long
+    Dim slotVar As Variant
+    Dim slotIdx As Long
+    Dim catKey As String
 
-    Dim rawProductCode As Variant
-    Dim rawCategory As Variant
-    Dim rawPrice As Variant
+    maxGroups = UBound(txData, 1)
+    Dim workspace() As Variant
+    ReDim workspace(1 To maxGroups, 1 To 4)
 
-    Dim productCode As String
-    Dim categoryKey As String
-    Dim normalizedCategory As String
-    Dim riskFlag As Boolean
-    Dim priceValue As Double
+    workspace(1, 1) = "Category"
+    workspace(1, 2) = "TxCount"
+    workspace(1, 3) = "TotalUnits"
+    workspace(1, 4) = "TotalRevenue"
+    groupCount = 1
 
-    BuildReferenceDataset arrReference, REF_ROW_COUNT
-    BuildMainDataset arrMain, MAIN_ROW_COUNT, arrReference
-
-    Set categoryIndex = New dictHandler
-
-    ' Build reference lookup index using SetValue (upsert behavior).
-    ' If a RawCategory appears more than once, the later row overwrites the prior mapping.
-    For r = 1 To UBound(arrReference, 1)
-        rawCategory = arrReference(r, 1)
-
-        If IsError(rawCategory) Then GoTo NextRefRow
-        If IsNull(rawCategory) Then GoTo NextRefRow
-
-        categoryKey = CStr(rawCategory)
-        If Len(categoryKey) = 0 Then GoTo NextRefRow
-
-        refPayload = Array(CStr(arrReference(r, 2)), CBool(arrReference(r, 3)))
-        categoryIndex.SetValue categoryKey, refPayload
-
-NextRefRow:
-    Next r
-
-    ' Prepare enriched output array.
-    ReDim arrOutput(1 To UBound(arrMain, 1), 1 To 6)
-
-    ' Process main dataset in one pass.
-    For r = 1 To UBound(arrMain, 1)
-        rawProductCode = arrMain(r, 1)
-        rawCategory = arrMain(r, 2)
-        rawPrice = arrMain(r, 3)
-
-        ' Default output values for this row.
-        productCode = vbNullString
-        categoryKey = vbNullString
-        normalizedCategory = "UNCLASSIFIED"
-        riskFlag = False
-        priceValue = 0#
-
-        ' Defensive checks before conversions.
-        If Not IsError(rawProductCode) Then
-            If Not IsNull(rawProductCode) Then
-                productCode = CStr(rawProductCode)
-            End If
-        End If
-
-        If Not IsError(rawCategory) Then
-            If Not IsNull(rawCategory) Then
-                categoryKey = CStr(rawCategory)
-            End If
-        End If
-
-        If Not IsError(rawPrice) Then
-            If Not IsNull(rawPrice) Then
-                priceValue = CDbl(rawPrice)
-            End If
-        End If
-
-        If Len(categoryKey) > 0 Then
-            If categoryIndex.TryGet(categoryKey, refValue) Then
-                refPayload = refValue
-                normalizedCategory = CStr(refPayload(0))
-                riskFlag = CBool(refPayload(1))
-
-                arrOutput(r, 1) = productCode
-                arrOutput(r, 2) = categoryKey
-                arrOutput(r, 3) = priceValue
-                arrOutput(r, 4) = normalizedCategory
-                arrOutput(r, 5) = riskFlag
-                arrOutput(r, 6) = "CLASSIFIED"
+    For r = 2 To UBound(txData, 1)
+        catKey = Trim$(CStr(txData(r, 1)))
+        If Len(catKey) > 0 Then
+            If rowIndexMap.TryGet(catKey, slotVar) Then
+                slotIdx = CLng(slotVar)
             Else
-                arrOutput(r, 1) = productCode
-                arrOutput(r, 2) = categoryKey
-                arrOutput(r, 3) = priceValue
-                arrOutput(r, 4) = "UNCLASSIFIED"
-                arrOutput(r, 5) = False
-                arrOutput(r, 6) = "MISSING_REFERENCE"
+                groupCount = groupCount + 1
+                slotIdx = groupCount
+                rowIndexMap.Add catKey, slotIdx
+                workspace(slotIdx, 1) = catKey
+                workspace(slotIdx, 2) = 0&
+                workspace(slotIdx, 3) = 0#
+                workspace(slotIdx, 4) = 0#
             End If
-        Else
-            arrOutput(r, 1) = productCode
-            arrOutput(r, 2) = vbNullString
-            arrOutput(r, 3) = priceValue
-            arrOutput(r, 4) = "UNCLASSIFIED"
-            arrOutput(r, 5) = False
-            arrOutput(r, 6) = "INVALID_CATEGORY"
+
+            workspace(slotIdx, 2) = CLng(workspace(slotIdx, 2)) + 1&
+            workspace(slotIdx, 3) = CDbl(workspace(slotIdx, 3)) + Val(txData(r, 2))
+            workspace(slotIdx, 4) = CDbl(workspace(slotIdx, 4)) + Val(txData(r, 3))
         End If
     Next r
 
-    ' Example preview of enriched output.
-    Debug.Print "Rows processed:"; UBound(arrOutput, 1)
-    PrintClassificationPreview arrOutput, 10
-End Sub
+    ' Trim unused tail rows into final compact result
+    Dim finalResult() As Variant
+    Dim c As Long
+    ReDim finalResult(1 To groupCount, 1 To 4)
 
-Private Sub BuildReferenceDataset(ByRef arrReference() As Variant, ByVal rowCount As Long)
-    Dim r As Long
-    Dim rawCategory As String
-    Dim normalizedCategory As String
-    Dim riskFlag As Boolean
+    For r = 1 To groupCount
+        For c = 1 To 4
+            finalResult(r, c) = workspace(r, c)
+        Next c
+    Next r
 
-    ReDim arrReference(1 To rowCount, 1 To 3)
+    AggregateByCategoryInMemory = finalResult
+End Function
+```
 
-    For r = 1 To rowCount
-        rawCategory = "CAT-" & Format$(((r - 1) Mod 40) + 1, "000")
+### Engineering Notes
+* **Complexity:** $O(n)$ single pass with **zero intermediate array copies** during accumulation.
+* **Determinism:** Output groups appear in exact first-seen order across both 32-bit and 64-bit Excel.
 
-        Select Case ((r - 1) Mod 5)
-            Case 0
-                normalizedCategory = "CHEMICALS"
-                riskFlag = True
-            Case 1
-                normalizedCategory = "ELECTRONICS"
-                riskFlag = False
-            Case 2
-                normalizedCategory = "MECHANICAL"
-                riskFlag = False
-            Case 3
-                normalizedCategory = "FOOD"
-                riskFlag = True
+---
+
+## Example 4 — Unicode Batch CSV Consolidation on OneDrive Paths
+
+### Scenario
+A workbook stored in a synced OneDrive folder needs to scan an `incoming` subfolder (containing filenames with non-ASCII Unicode characters such as `catálogo_otoño.csv` or `データ_01.csv`), merge all UTF-8 CSV payloads (stripping duplicate headers), write a clean UTF-8 BOM-less master file to `processed\consolidated.csv`, and strip any Windows *Mark of the Web* stream.
+
+### Implementation
+
+```vb
+Option Explicit
+
+Public Function ConsolidateUtf8CsvBatch(ByVal hostWb As Workbook) As Long
+    ' Returns the number of UTF-8 CSV files consolidated.
+    Dim baseDir As String
+    Dim incomingDir As String
+    Dim outputDir As String
+    Dim outputFile As String
+    Dim fileList As Variant
+    Dim i As Long
+    Dim rawCsv As String
+    Dim bodySlice As String
+    Dim firstLineEnd As Long
+    Dim mergedChunks() As String
+    Dim chunkCount As Long
+    Dim finalPayload As String
+
+    On Error GoTo EH
+
+    If hostWb Is Nothing Then Exit Function
+
+    ' 1. Resolve OneDrive https:// URL to local disk path
+    baseDir = FileHandler.ResolveLocalPathIO(hostWb.Path)
+    If Len(baseDir) = 0 Or Left$(LCase$(baseDir), 4) = "http" Then
+        Err.Raise 75, "ConsolidateUtf8CsvBatch", "Unable to resolve local disk path for workbook."
+    End If
+
+    incomingDir = baseDir & "\incoming"
+    outputDir = baseDir & "\processed"
+    outputFile = outputDir & "\consolidated_utf8.csv"
+
+    If Not FileHandler.FolderExistsIO(incomingDir) Then Exit Function
+    If Not FileHandler.FolderCreateIO(outputDir) Then
+        Err.Raise 75, "ConsolidateUtf8CsvBatch", "Unable to create output directory: " & outputDir
+    End If
+
+    ' 2. Enumerate *.csv files with full UTF-16 filename fidelity
+    fileList = FileHandler.ListFilesIO(incomingDir, "*.csv", includeSubfolders:=True)
+    If UBound(fileList) < LBound(fileList) Then Exit Function
+
+    ReDim mergedChunks(0 To UBound(fileList))
+    chunkCount = 0
+
+    For i = LBound(fileList) To UBound(fileList)
+        FileHandler.UnblockLocalFile CStr(fileList(i))
+        rawCsv = FileHandler.StreamReadUTF8IO(CStr(fileList(i)))
+
+        ' Strip UTF-8 BOM character (&HFEFF) if present in source file
+        If Len(rawCsv) > 0 Then
+            If AscW(Left$(rawCsv, 1)) = &HFEFF Then
+                rawCsv = Mid$(rawCsv, 2)
+            End If
+        End If
+
+        If Len(rawCsv) > 0 Then
+            If chunkCount = 0 Then
+                ' Keep header from the first non-empty file
+                mergedChunks(chunkCount) = TrimTrailingCrLf(rawCsv)
+                chunkCount = chunkCount + 1
+            Else
+                ' Skip header line on subsequent files
+                firstLineEnd = InStr(1, rawCsv, vbLf, vbBinaryCompare)
+                If firstLineEnd > 0 And firstLineEnd < Len(rawCsv) Then
+                    bodySlice = TrimTrailingCrLf(Mid$(rawCsv, firstLineEnd + 1))
+                    If Len(bodySlice) > 0 Then
+                        mergedChunks(chunkCount) = bodySlice
+                        chunkCount = chunkCount + 1
+                    End If
+                End If
+            End If
+        End If
+    Next i
+
+    If chunkCount > 0 Then
+        ReDim Preserve mergedChunks(0 To chunkCount - 1)
+        finalPayload = Join(mergedChunks, vbCrLf) & vbCrLf
+        FileHandler.StreamWriteUTF8IO outputFile, finalPayload, includeBOM:=False
+        ConsolidateUtf8CsvBatch = chunkCount
+    End If
+
+Cleanup:
+    Erase mergedChunks
+    finalPayload = vbNullString
+    Exit Function
+
+EH:
+    Dim errNum As Long
+    Dim errSrc As String
+    Dim errDesc As String
+    errNum = Err.Number
+    errSrc = Err.Source
+    errDesc = Err.Description
+    Erase mergedChunks
+    Err.Raise errNum, errSrc, errDesc
+End Function
+
+Private Function TrimTrailingCrLf(ByVal textIn As String) As String
+    Dim n As Long
+    n = Len(textIn)
+    Do While n > 0
+        Select Case Mid$(textIn, n, 1)
+            Case vbCr, vbLf
+                n = n - 1
             Case Else
-                normalizedCategory = "GENERAL"
-                riskFlag = False
+                Exit Do
         End Select
-
-        arrReference(r, 1) = rawCategory
-        arrReference(r, 2) = normalizedCategory
-        arrReference(r, 3) = riskFlag
-    Next r
-End Sub
-
-Private Sub BuildMainDataset(ByRef arrMain() As Variant, _
-                             ByVal rowCount As Long, _
-                             ByRef arrReference() As Variant)
-    Dim r As Long
-    Dim categoryPool As Long
-    Dim categoryNumber As Long
-
-    ReDim arrMain(1 To rowCount, 1 To 3)
-
-    categoryPool = 60 ' Larger than reference domain to create missing mappings.
-
-    For r = 1 To rowCount
-        arrMain(r, 1) = "PRD-" & Format$(r, "000000")
-
-        categoryNumber = ((r - 1) Mod categoryPool) + 1
-        arrMain(r, 2) = "CAT-" & Format$(categoryNumber, "000")
-
-        arrMain(r, 3) = CDbl((r Mod 250) + 1) * 0.95
-    Next r
-
-    ' Inject a few invalid values to demonstrate defensive handling.
-    If rowCount >= 3 Then arrMain(3, 2) = Null
-    If rowCount >= 7 Then arrMain(7, 2) = CVErr(2042) ' #N/A
-End Sub
-
-Private Sub PrintClassificationPreview(ByRef arrOutput() As Variant, ByVal maxRows As Long)
-    Dim r As Long
-    Dim lastRow As Long
-
-    lastRow = UBound(arrOutput, 1)
-    If maxRows < lastRow Then lastRow = maxRows
-
-    Debug.Print "ProductCode", "RawCategory", "Price", "NormalizedCategory", "RiskFlag", "Status"
-
-    For r = 1 To lastRow
-        Debug.Print _
-            CStr(arrOutput(r, 1)), _
-            CStr(arrOutput(r, 2)), _
-            CDbl(arrOutput(r, 3)), _
-            CStr(arrOutput(r, 4)), _
-            CBool(arrOutput(r, 5)), _
-            CStr(arrOutput(r, 6))
-    Next r
-End Sub
+    Loop
+    If n > 0 Then TrimTrailingCrLf = Left$(textIn, n)
+End Function
 ```
 
-### Complexity discussion
+### Engineering Notes
+* **Zero ANSI Path Corruption:** Because `ListFilesIO` (`FindFirstFileW`) and `StreamReadUTF8IO` (`CreateFileW`) operate on native UTF-16 pointers, files named in Japanese, Cyrillic, Greek, or accented Latin scripts open cleanly regardless of Windows regional locale.
+* **Memory Ceiling:** `Join(mergedChunks, vbCrLf)` allocates a single contiguous string in $O(N)$ total bytes rather than quadratic `finalPayload = finalPayload & ...` concatenation. Keep total batch size below ~250 MB on 32-bit Office.
 
-A naive implementation would scan the reference dataset for every row in the main dataset, which is approximately `O(n * m)` where `n` is the main row count and `m` is the reference row count.
+---
 
-With an in-memory reference index, the work is split into:
+## Example 5 — Authenticated REST Pipeline & Binary Multipart Upload
 
-1. Build the reference lookup: `O(m)`
-2. Classify the main dataset in one pass: `O(n)`
+### Scenario
+Authenticate against an HTTPS REST service using a Bearer token stored transiently in RAM, query active batch metadata using RFC 3986 UTF-8 percent-encoding, upload a local binary `.xlsx` or `.csv` report via `multipart/form-data` alongside metadata fields, download a PDF audit receipt, and physically wipe the API token from process memory upon completion or failure.
 
-The expected behavior is therefore `O(m) + O(n)`, plus hashing work per insert/lookup. Because the lookup key is a String (`RawCategory`), hashing cost is `O(k)` where `k` is key length.
+### Implementation
 
-### Memory considerations
+```vb
+Option Explicit
 
-This pattern keeps the reference dataset, main dataset, lookup index, and enriched output array in memory at the same time. That is often acceptable when predictable one-pass processing is more important than minimizing memory usage.
+Public Function SyncBatchReportToApi( _
+    ByVal apiBaseUrl As String, _
+    ByRef bearerToken As String, _
+    ByVal localReportPath As String, _
+    ByVal receiptPdfPath As String) As Boolean
 
-Memory usage is influenced by:
+    Dim authHeaders As New dictHandler
+    Dim formFields As New dictHandler
+    Dim authHeaderValue As String
+    Dim queryUrl As String
+    Dim statusJson As String
+    Dim uploadResp As String
 
-1. Number of rows in the main dataset.
-2. Number of rows in the reference dataset.
-3. Number of unique category keys.
-4. Average length of `ProductCode` and `RawCategory` strings.
-5. Size of the enriched output array.
+    On Error GoTo Cleanup
 
-If memory becomes a constraint, the main dataset can be processed in chunks while reusing the same reference index.
+    If Len(bearerToken) = 0 Then Exit Function
+    If Not FileHandler.FileExistsIO(FileHandler.ResolveLocalPathIO(localReportPath)) Then Exit Function
 
-### When to avoid this pattern
+    ' 1. Build Authorization header without persisting secrets to disk
+    authHeaderValue = "Bearer " & bearerToken
+    authHeaders.Add "Authorization", authHeaderValue
+    authHeaders.Add "X-Client-Version", "VBA-ZeroCOM-Core/2.4"
 
-Use a simpler or different approach when this pattern is not a good fit:
+    ' 2. Pre-flight status check with zero-allocation UTF-8 URL encoding
+    queryUrl = apiBaseUrl & "/v1/batches/status?scope=" & _
+               NetHandler.URLEncodeUTF8("inventory:eu-west/2026")
 
-1. Small datasets, where a direct scan may be simpler to maintain.
-2. Non-String category keys that are not normalized to String before lookup.
-3. Extremely long category keys, where hashing and storage overhead become significant.
-4. Cases where classification rules depend on multi-row context rather than a single-row lookup.
+    statusJson = NetHandler.HttpGetTextNet(queryUrl, useAnsi:=False, customHeaders:=authHeaders)
+    If InStr(1, statusJson, """error"":", vbBinaryCompare) > 0 Then
+        GoTo Cleanup
+    End If
+
+    ' 3. Binary-safe multipart/form-data upload (single Byte() buffer, zero UTF-16 corruption)
+    formFields.Add "environment", "production"
+    formFields.Add "checksum_mode", "sha256"
+
+    uploadResp = NetHandler.HttpUploadNet( _
+        urlPath:=apiBaseUrl & "/v1/batches/upload", _
+        fieldName:="batch_file", _
+        fileData:=localReportPath, _
+        isRawContent:=False, _
+        extraParams:=formFields, _
+        fileMimeType:="application/octet-stream", _
+        includeAjaxHeader:=False)
+
+    If Len(uploadResp) = 0 Then GoTo Cleanup
+
+    ' 4. Download binary PDF receipt reusing persistent TLS session & auth headers
+    If Not NetHandler.HttpDownloadFileNet( _
+        urlPath:=apiBaseUrl & "/v1/batches/latest-receipt.pdf", _
+        localPath:=receiptPdfPath, _
+        customHeaders:=authHeaders) Then
+        GoTo Cleanup
+    End If
+
+    SyncBatchReportToApi = True
+
+Cleanup:
+    ' 5. Mandatory RAM & session hygiene (executes on both success and error paths)
+    authHeaders.Clear
+    formFields.Clear
+
+    ' Pass variables directly ByRef (NEVER wrap in parentheses)
+    FileHandler.SecureWipeString authHeaderValue
+    FileHandler.SecureWipeString bearerToken
+
+    NetHandler.HttpResetSessionNet
+End Function
+```
+
+### Engineering Notes
+* **Physical Memory Hygiene:** `SecureWipeString` zeroes the UTF-16 `BSTR` buffers of both `authHeaderValue` and caller-supplied `bearerToken` via `RtlFillMemory` before releasing them, and `HttpResetSessionNet` purges session cookies and sockets.
+* **Binary Integrity:** Passing `fileMimeType:="application/octet-stream"` (or `"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"`) in `HttpUploadNet` streams raw bytes from `FileHandler.StreamReadBinaryIO` directly into the multipart `Byte()` payload without corrupting compressed `.xlsx` / `.zip` headers.
