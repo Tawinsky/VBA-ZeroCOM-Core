@@ -3,6 +3,7 @@
 This guide provides complete, compilable production patterns demonstrating how [`dictHandler.cls`](API_DictHandler.md), [`FileHandler.bas`](API_FileHandler.md), and [`NetHandler.bas`](API_NetHandler.md) operate together in high-volume, Zero-COM VBA pipelines.
 
 All worksheet examples enforce:
+
 * **100% In-Memory Array Processing:** Zero cell-by-cell (`Range.Cells` / `Offset`) iteration; ranges are captured once via `.Value2` into 2D `Variant` arrays and written back in a single block operation.
 * **Explicit Workbook Context:** Procedures accept an explicit `targetWb As Workbook` parameter (defaulting safely to `ActiveWorkbook`) so they execute identically inside standalone `.xlsm` workbooks or compiled `.xlam` add-ins without `ThisWorkbook` sheet-lookup failures.
 * **Deterministic Environment & RAM Cleanup:** Excel calculation/screen states and sensitive `BSTR` buffers are always restored or scrubbed inside guaranteed `Cleanup:` blocks.
@@ -11,17 +12,18 @@ All worksheet examples enforce:
 
 ## Index
 
-1. [**In-Memory Hash Join (`Orders` $\bowtie$ `Products`)**](#example-1--in-memory-hash-join-orders--products) — `dictHandler` ($O(n + m)$ lookup enrichment)
-2. [**Order-Preserving Deduplication**](#example-2--order-preserving-2d-dataset-deduplication) — `dictHandler` (single-pass duplicate filtering)
-3. [**Single-Pass Multi-Metric Aggregation (`GROUP BY`)**](#example-3--single-pass-multi-metric-aggregation-group-by) — `dictHandler` (index-mapped accumulators without array re-boxing)
-4. [**Unicode Batch CSV Consolidation on Synced OneDrive Paths**](#example-4--unicode-batch-csv-consolidation-on-onedrive-paths) — `FileHandler` (`ResolveLocalPathIO` + `ListFilesIO` + `StreamReadUTF8IO` + `StreamWriteUTF8IO`)
-5. [**Authenticated REST Pipeline & Binary Multipart Upload**](#example-5--authenticated-rest-pipeline--binary-multipart-upload) — `NetHandler` + `dictHandler` + `FileHandler` (Bearer auth, LUT URL encoding, multipart upload, and `SecureWipeString`)
+1. [**In-Memory Hash Join (`Orders` x `Products`)**](#example-1-in-memory-hash-join) — `dictHandler` ($O(n + m)$ lookup enrichment)
+2. [**Order-Preserving Deduplication**](#example-2-order-preserving-2d-dataset-deduplication) — `dictHandler` (single-pass duplicate filtering)
+3. [**Single-Pass Multi-Metric Aggregation (`GROUP BY`)**](#example-3-single-pass-multi-metric-aggregation) — `dictHandler` (index-mapped accumulators without array re-boxing)
+4. [**Unicode Batch CSV Consolidation on Synced OneDrive Paths**](#example-4-unicode-batch-csv-consolidation-on-onedrive-paths) — `FileHandler` (`ResolveLocalPathIO` + `ListFilesIO` + `StreamReadUTF8IO` + `StreamWriteUTF8IO`)
+5. [**Authenticated REST Pipeline & Binary Multipart Upload**](#example-5-authenticated-rest-pipeline-and-binary-multipart-upload) — `NetHandler` + `dictHandler` + `FileHandler` (Bearer auth, LUT URL encoding, multipart upload, and `SecureWipeString`)
 
 ---
 
-## Example 1 — In-Memory Hash Join (`Orders` $\bowtie$ `Products`)
+## Example 1: In-Memory Hash Join
 
 ### Scenario
+
 Enrich an `Orders` worksheet (`OrderID | SKU | Qty`) with `ProductName` and `UnitPrice` from a `Products` master table (`SKU | ProductName | UnitPrice`) and compute `LineTotal`, avoiding slow `VLOOKUP`/`XLOOKUP` recalculation chains across $>100\text{k}$ rows.
 
 ### Implementation
@@ -127,15 +129,17 @@ End Sub
 ```
 
 ### Engineering Notes
+
 * **Complexity:** $O(n + m)$ average time, where $n$ is `Products` row count and $m$ is `Orders` row count, versus $O(n \times m)$ for unsorted linear scans.
 * **Memory:** Storing the integer row index `r` inside `skuIndex` instead of duplicating row sub-arrays keeps dictionary payload overhead minimal (`16` bytes per `Variant` slot).
 * **When to Avoid:** If `Products` has duplicate SKUs requiring one-to-many cartesian expansion, store a collection of row indices or pre-aggregate `Products` first.
 
 ---
 
-## Example 2 — Order-Preserving 2D Dataset Deduplication
+## Example 2: Order-Preserving 2D Dataset Deduplication
 
 ### Scenario
+
 Filter a raw staging sheet (`RawImport`) down to unique records based on a composite key (`Brand | Reference`), preserving the exact first-seen row order and writing the compacted dataset to `CleanImport`.
 
 ### Implementation
@@ -226,18 +230,21 @@ End Sub
 ```
 
 ### Engineering Notes
+
 * **Complexity:** $O(n \times c)$ time where $n$ is input rows and $c$ is column count; $O(u)$ hash map entries where $u \le n$ is unique key count.
 * **Delimiter Safety:** Always join multi-column keys with an unambiguous separator (`"|"` or `vbNullChar`) so `("AB", "C")` never collides with `("A", "BC")`.
 
 ---
 
-## Example 3 — Single-Pass Multi-Metric Aggregation (`GROUP BY`)
+## Example 3: Single-Pass Multi-Metric Aggregation
 
 ### Scenario
+
 Aggregate transaction rows (`Category | Units | NetAmount`) to compute `OrderCount`, `TotalUnits`, and `TotalRevenue` per category in a single pass.
 
 ### Architectural Optimization
-Storing a small `Variant()` array inside a dictionary for every group forces VBA to copy the array out and back on every update. Instead, map each `Category` key to its **row slot index** inside a preallocated 2D output buffer (`aggOut`) and mutate accumulators directly in place.
+
+Storing a small `Variant()` array inside a dictionary for every group forces VBA to copy the array out and back on every update. Instead, map each `Category` key to its **row slot index** inside a preallocated 2D output buffer (`workspace`) and mutate accumulators directly in place.
 
 ### Implementation
 
@@ -304,15 +311,17 @@ End Function
 ```
 
 ### Engineering Notes
+
 * **Complexity:** $O(n)$ single pass with **zero intermediate array copies** during accumulation.
 * **Determinism:** Output groups appear in exact first-seen order across both 32-bit and 64-bit Excel.
 
 ---
 
-## Example 4 — Unicode Batch CSV Consolidation on OneDrive Paths
+## Example 4: Unicode Batch CSV Consolidation on OneDrive Paths
 
 ### Scenario
-A workbook stored in a synced OneDrive folder needs to scan an `incoming` subfolder (containing filenames with non-ASCII Unicode characters such as `catálogo_otoño.csv` or `データ_01.csv`), merge all UTF-8 CSV payloads (stripping duplicate headers), write a clean UTF-8 BOM-less master file to `processed\consolidated.csv`, and strip any Windows *Mark of the Web* stream.
+
+A workbook stored in a synced OneDrive folder needs to scan an `incoming` subfolder (containing filenames with non-ASCII Unicode characters such as `catálogo_otoño.csv` or `データ_01.csv`), merge all UTF-8 CSV payloads (stripping duplicate headers), write a clean UTF-8 BOM-less master file to `processed\consolidated_utf8.csv`, and strip any Windows *Mark of the Web* stream.
 
 ### Implementation
 
@@ -429,14 +438,16 @@ End Function
 ```
 
 ### Engineering Notes
+
 * **Zero ANSI Path Corruption:** Because `ListFilesIO` (`FindFirstFileW`) and `StreamReadUTF8IO` (`CreateFileW`) operate on native UTF-16 pointers, files named in Japanese, Cyrillic, Greek, or accented Latin scripts open cleanly regardless of Windows regional locale.
 * **Memory Ceiling:** `Join(mergedChunks, vbCrLf)` allocates a single contiguous string in $O(N)$ total bytes rather than quadratic `finalPayload = finalPayload & ...` concatenation. Keep total batch size below ~250 MB on 32-bit Office.
 
 ---
 
-## Example 5 — Authenticated REST Pipeline & Binary Multipart Upload
+## Example 5: Authenticated REST Pipeline and Binary Multipart Upload
 
 ### Scenario
+
 Authenticate against an HTTPS REST service using a Bearer token stored transiently in RAM, query active batch metadata using RFC 3986 UTF-8 percent-encoding, upload a local binary `.xlsx` or `.csv` report via `multipart/form-data` alongside metadata fields, download a PDF audit receipt, and physically wipe the API token from process memory upon completion or failure.
 
 ### Implementation
@@ -515,5 +526,6 @@ End Function
 ```
 
 ### Engineering Notes
+
 * **Physical Memory Hygiene:** `SecureWipeString` zeroes the UTF-16 `BSTR` buffers of both `authHeaderValue` and caller-supplied `bearerToken` via `RtlFillMemory` before releasing them, and `HttpResetSessionNet` purges session cookies and sockets.
 * **Binary Integrity:** Passing `fileMimeType:="application/octet-stream"` (or `"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"`) in `HttpUploadNet` streams raw bytes from `FileHandler.StreamReadBinaryIO` directly into the multipart `Byte()` payload without corrupting compressed `.xlsx` / `.zip` headers.

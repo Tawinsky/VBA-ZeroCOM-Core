@@ -14,7 +14,7 @@
 `NetHandler` provides a persistent, cookie-aware HTTP/HTTPS client and binary `multipart/form-data` uploader without requiring `MSXML2` or any compile-time TypeLib references in `Tools -> References`.
 
 ### Core Guarantees
-* **Persistent Session Singleton:** A single `WinHttpRequest.5.1` instance (`mPersistentHTTP`) preserves TCP keep-alive state and session cookies across sequential requests (`Login` $\rightarrow$ `Query` $\rightarrow$ `Upload` $\rightarrow$ `Download`) until `HttpResetSessionNet` is called.
+* **Persistent Session Singleton:** A single `WinHttpRequest.5.1` instance (`mPersistentHTTP`) preserves TCP keep-alive state and session cookies across sequential requests (`Login` -> `Query` -> `Upload` -> `Download`) until `HttpResetSessionNet` is called.
 * **Enforced Modern TLS & Strict Certificates:** All requests configure `WinHttpRequestOption_SecureProtocols = &H2800` (TLS 1.1 / 1.2 / 1.3) and `WinHttpRequestOption_SslErrorIgnoreFlags = 0` (rejecting self-signed or expired certificates).
 * **Default Timeouts:** Resolve = `5,000 ms`, Connect = `5,000 ms`, Send = `30,000 ms`, Receive = `60,000 ms` (overridable per call in `HttpExecuteNet`).
 * **Automatic Memory Scrubbing:** Request payloads, login credentials, and multipart buffers are scrubbed via `FileHandler.SecureWipeString` and `Erase` inside `Cleanup:` blocks.
@@ -52,10 +52,10 @@ Master synchronous HTTP/HTTPS dispatcher.
 * **Parameters:**
   * `method`: Uppercase HTTP verb (`"GET"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"`).
   * `urlPath`: Fully qualified `http://` or `https://` target URL.
-  * `payload`: Optional request body string. Encoded to UTF-8 bytes prior to `.Send`, and **physically wiped from RAM** (`SecureWipeString` on local copy; note `ByVal` keeps caller variable intact unless caller also wipes its own variable).
+  * `payload`: Optional request body string. Encoded to UTF-8 bytes prior to `.Send`, and physically wiped from RAM (`SecureWipeString` on local copy; note `ByVal` keeps caller variable intact unless caller also wipes its own variable).
   * `useAnsi`: Decodes response bytes via `AnsiBytesToStringIO` (`CP_ACP`) when `True`, or `UTF8BytesToStringIO` (`CP_UTF8`) when `False` (default).
   * `customTimeout`: Custom receive timeout in milliseconds (`<= 0` uses default `60,000 ms`).
-  * `customHeaders`: Optional `dictHandler` mapping header names to header values (e.g., `"Authorization"` $\rightarrow$ `"Bearer ..."`).
+  * `customHeaders`: Optional `dictHandler` mapping header names to header values (e.g., `"Authorization"` -> `"Bearer ..."`).
   * `contentType`: Explicit `Content-Type` header when sending a non-empty `payload`. When omitted, auto-detects `application/json; charset=utf-8` if `payload` starts with `{` or `[`, `application/x-www-form-urlencoded` if `payload` contains `=`, or falls back to `application/json; charset=utf-8`.
 * **Returns:** Decoded response body for `HTTP 200..299` (`vbNullString` on `204 No Content` or empty body), or a valid escaped JSON error object.
 
