@@ -13,7 +13,7 @@ The library is structured into two explicit dependency tiers so projects can imp
 | Layer | Module | Version | Dependency Model | Replaces | Core Capabilities |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Layer 0** *(Strict Zero-COM)* | [`src/dictHandler.cls`](src/dictHandler.cls) | `v1.1.0` | `kernel32.dll` (`RtlMoveMemory` only). Standalone. | `Scripting.Dictionary` (`scrrun.dll`) | Deterministic `Djb2Xor33` hash map, power-of-two buckets, tombstone compaction, zero-alloc hashing, bit-exact x86/x64 parity. |
-| **Layer 0** *(Strict Zero-COM)* | [`src/FileHandler.bas`](src/FileHandler.bas) | `v2.4.2` | Win32 flat C APIs (`kernel32`, `shell32`, `crypt32`, `version`). Standalone. | `Scripting.FileSystemObject`, `ADODB.Stream`, VBA `Open`/`Dir`/`Kill` | End-to-end UTF-16 path & stream I/O (`CreateFileW`), UTF-8/ANSI transcoding, Base64, OneDrive URL resolution, MotW ADS removal, physical BSTR RAM zeroing. |
+| **Layer 0** *(Strict Zero-COM)* | [`src/FileHandler.bas`](src/FileHandler.bas) | `v2.4.3` | Win32 flat C APIs (`kernel32`, `shell32`, `crypt32`, `version`). Standalone. | `Scripting.FileSystemObject`, `ADODB.Stream`, VBA `Open`/`Dir`/`Kill` | End-to-end UTF-16 path & lock-tolerant stream I/O (`CreateFileW`), UTF-8/ANSI transcoding, Base64, OneDrive URL resolution, MotW ADS removal, physical BSTR RAM zeroing. |
 | **Layer 1** *(Zero-Reference Transport)* | [`src/NetHandler.bas`](src/NetHandler.bas) | `v2.4.1` | Requires `FileHandler` + `dictHandler` + OS-native `winhttp.dll` (`WinHttpRequest.5.1`). | `MSXML2.XMLHTTP`, `MSXML2.ServerXMLHTTP`, TypeLib refs | Persistent cookie-aware HTTP/HTTPS session, TLS 1.2/1.3 enforcement, custom header injection, single-buffer binary `multipart/form-data` uploads, LUT-accelerated URL encoding. |
 
 ### Dependency Graph
@@ -163,7 +163,7 @@ End Sub
 
 * [**Architecture & Internals (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) — Memory layout, 32-bit/64-bit ABI alignment, hash parity math, capacity ceilings, and security model.
 * [**`dictHandler` API Reference (`docs/API_DictHandler.md`)**](docs/API_DictHandler.md) — Complete method/property contracts, error codes, load-factor thresholds, and complexity guarantees.
-* [**`FileHandler` API Reference (`docs/API_FileHandler.md`)**](docs/API_FileHandler.md) — All 19 Win32 stream, encoding, filesystem, cloud-path, and RAM hygiene procedures.
+* [**`FileHandler` API Reference (`docs/API_FileHandler.md`)**](docs/API_FileHandler.md) — All 20 Win32 stream, encoding, filesystem, cloud-path, Mark-of-the-Web, and RAM hygiene procedures.
 * [**`NetHandler` API Reference (`docs/API_NetHandler.md`)**](docs/API_NetHandler.md) — Session lifecycle, TLS hardening, multipart binary uploads, URL encoders, and JSON error envelopes.
 * [**End-to-End Examples (`docs/EXAMPLES.md`)**](docs/EXAMPLES.md) — Production patterns for in-memory ETL joins, deduplication, frequency aggregation, Unicode batch file pipelines, and authenticated REST workflows.
 
