@@ -3,39 +3,38 @@
 * **Source File:** [`src/NetHandler.bas`](../src/NetHandler.bas)
 * **Module Type:** Standard Module (`Option Private Module`)
 * **Architectural Tier:** Layer 1 — Zero-Reference OS Transport
-* **Project Dependencies:** [`dictHandler.cls`](API_DictHandler.md) (`v1.1.0+`) and [`FileHandler.bas`](API_FileHandler.md) (`v2.4.0+`)
-* **System Dependencies:** `winhttp.dll` (`WinHttp.WinHttpRequest.5.1` via late-binding) and `kernel32.dll` (`RtlMoveMemory`)
+* **Project Dependencies:** [`FileHandler.bas`](API_FileHandler.md) + [`dictHandler.cls`](API_DictHandler.md)
+* **System Dependencies:** `winhttp.dll` (`WinHttp.WinHttpRequest.5.1` via late binding) + `kernel32.dll` (`RtlMoveMemory`)
 * **Supported Runtimes:** Windows VBA7+ (32-bit and 64-bit)
 
 ---
 
 ## 1. Overview & Behavioral Contracts
 
-`NetHandler` provides a persistent, cookie-aware HTTP/HTTPS client and binary `multipart/form-data` uploader without requiring `MSXML2` or any compile-time TypeLib references in `Tools -> References`.
+`NetHandler` provides a zero-reference HTTP/HTTPS client and binary-safe `multipart/form-data` upload engine without requiring compile-time `MSXML2` or `WinHTTP` TypeLib references in `Tools -> References`.
 
 ### Core Guarantees
-* **Persistent Session Singleton:** A single `WinHttpRequest.5.1` instance (`mPersistentHTTP`) preserves TCP keep-alive state and session cookies across sequential requests (`Login` -> `Query` -> `Upload` -> `Download`) until `HttpResetSessionNet` is called.
-* **Enforced Modern TLS & Strict Certificates:** All requests configure `WinHttpRequestOption_SecureProtocols = &H2800` (TLS 1.1 / 1.2 / 1.3) and `WinHttpRequestOption_SslErrorIgnoreFlags = 0` (rejecting self-signed or expired certificates).
-* **Default Timeouts:** Resolve = `5,000 ms`, Connect = `5,000 ms`, Send = `30,000 ms`, Receive = `60,000 ms` (overridable per call in `HttpExecuteNet`).
-* **Automatic Memory Scrubbing:** Request payloads, login credentials, and multipart buffers are scrubbed via `FileHandler.SecureWipeString` and `Erase` inside `Cleanup:` blocks.
+* **Persistent Singleton Cookie Jar:** All requests share a managed module-level `WinHttp.WinHttpRequest.5.1` instance (`GetSession`), automatically preserving session cookies (`Set-Cookie`) across login, query, upload, and binary download calls until `HttpResetSessionNet` is invoked.
+* **Uniform TLS Hardening:** Every request enforces modern TLS protocols (`WinHttpRequestOption_SecureProtocols = &H2800`), strict SSL certificate verification (`WinHttpRequestOption_SslErrorIgnoreFlags = 0`), automatic redirects, and explicit resolve/connect/send/receive timeouts.
+* **Single-Buffer Binary Multipart Uploads:** `HttpUploadNet` reads local files as raw bytes via `FileHandler.StreamReadBinaryIO` and assembles boundary headers, form fields, and binary file payloads into a single contiguous `Byte()` array via `RtlMoveMemoryPtr`—preventing UTF-16 transcoding corruption on `.xlsx`, `.pdf`, `.zip`, or image uploads and eliminating $3\times$ RAM spikes.
+* **Zero-Allocation URL Encoding:** Static lookup tables (`mHexLut`, `mCharLut`, and RFC 3986 unreserved masks) encode arbitrary UTF-8 query parameters in $O(n)$ time with zero per-byte `BSTR` heap allocations.
+* **Automatic RAM Hygiene:** Sensitive request payloads, login credentials, and multipart text headers are scrubbed in place via `FileHandler.SecureWipeString` inside guaranteed `Cleanup:` blocks, and transient `Byte()` buffers are immediately `Erase`d.
 
 ---
 
-## 2. Error & Response Model
+## 2. Error & Status Model
 
-`NetHandler` never propagates unhandled COM/network runtime exceptions to callers; instead, each procedure returns a deterministic transport contract:
-
-| Procedure | Success (`HTTP 2xx`) | Non-2xx HTTP Status | Network / Timeout / TLS Failure |
-| :--- | :--- | :--- | :--- |
-| `HttpExecuteNet`, `HttpGetTextNet`, `HttpGetRequestNet` | Decoded response body (`String`) | Escaped JSON envelope: `{"error":"http_<code>","message":"<StatusText>"}` | Escaped JSON envelope: `{"error":"net_err","message":"<Err.Description>"}` |
-| `HttpLoginNet` | `True` (when response is non-empty, not a `net_err`/`http_` envelope, and omits `checkString`) | `False` | `False` |
-| `HttpDownloadFileNet` | Writes file via `StreamWriteBinaryIO` and returns `True` | `False` | `False` |
-| `HttpGetBinaryNet` | Raw `Byte()` payload | Unallocated `Byte()` array | Unallocated `Byte()` array |
-| `HttpUploadNet` | UTF-8 decoded response body (`String`) | `vbNullString` | `vbNullString` |
+| Procedure | Success Return | Non-2xx / Network Failure Return |
+| :--- | :--- | :--- |
+| `HttpExecuteNet`, `HttpGetTextNet`, `HttpGetRequestNet` | Decoded response body (`UTF-8` by default, or `CP_ACP` when `useAnsi:=True`) for HTTP `200..299` (`vbNullString` on `204` or empty body). | Structured, properly escaped JSON error envelope: `{"error":"http_<code>","message":"<StatusText>"}` on non-2xx HTTP status, or `{"error":"net_err","message":"<Err.Description>"}` on transport/DNS/TLS failure. |
+| `HttpGetBinaryNet` | 0-based `Byte()` array for HTTP `200..299`. | Unallocated `Byte()` array. |
+| `HttpDownloadFileNet` | Writes binary stream to resolved local path and returns `True` on HTTP `200..299`. | Returns `False` (no partial file written on non-2xx status). |
+| `HttpLoginNet` | Returns `True` when response is non-empty, non-error, and omits `checkString`. | Returns `False`; scrubs credential payload and HTML response from RAM. |
+| `HttpUploadNet` | Server response text (UTF-8 decoded) on HTTP `200..299`. | `vbNullString` on missing file, transport error, or non-2xx status. |
 
 ---
 
-## 3. Section 1 — Core Orchestrator
+## 3. Section 1 — Core HTTP Engine
 
 ### `HttpExecuteNet`
 ```vb
@@ -48,28 +47,54 @@ Public Function HttpExecuteNet( _
     Optional ByVal customHeaders As dictHandler = Nothing, _
     Optional ByVal contentType As String = vbNullString) As String
 ```
-Master synchronous HTTP/HTTPS dispatcher.
-* **Parameters:**
-  * `method`: Uppercase HTTP verb (`"GET"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"`).
-  * `urlPath`: Fully qualified `http://` or `https://` target URL.
-  * `payload`: Optional request body string. Encoded to UTF-8 bytes prior to `.Send`, and physically wiped from RAM (`SecureWipeString` on local copy; note `ByVal` keeps caller variable intact unless caller also wipes its own variable).
-  * `useAnsi`: Decodes response bytes via `AnsiBytesToStringIO` (`CP_ACP`) when `True`, or `UTF8BytesToStringIO` (`CP_UTF8`) when `False` (default).
-  * `customTimeout`: Custom receive timeout in milliseconds (`<= 0` uses default `60,000 ms`).
-  * `customHeaders`: Optional `dictHandler` mapping header names to header values (e.g., `"Authorization"` -> `"Bearer ..."`).
-  * `contentType`: Explicit `Content-Type` header when sending a non-empty `payload`. When omitted, auto-detects `application/json; charset=utf-8` if `payload` starts with `{` or `[`, `application/x-www-form-urlencoded` if `payload` contains `=`, or falls back to `application/json; charset=utf-8`.
-* **Returns:** Decoded response body for `HTTP 200..299` (`vbNullString` on `204 No Content` or empty body), or a valid escaped JSON error object.
+Central HTTP/HTTPS orchestrator supporting `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and custom verbs.
+* **`payload`**: Optional request body encoded to UTF-8 bytes prior to transmission and physically wiped from RAM (`SecureWipeString payload`) in `Cleanup:`. Note: If the caller wants to retain a string variable in memory, pass a copy or expression; passing a variable directly scrubs its buffer after send.
+* **`useAnsi`**: Decodes response bytes via `FileHandler.AnsiBytesToStringIO` (`CP_ACP`) when `True`, or `FileHandler.UTF8BytesToStringIO` (`CP_UTF8`) when `False` (default).
+* **`customTimeout`**: Custom receive timeout in milliseconds (defaults to `60,000 ms` when $\le 0$; resolve = `5,000 ms`, connect = `5,000 ms`, send = `30,000 ms`).
+* **`customHeaders`**: Optional `dictHandler` mapping header names to header values (e.g., `"Authorization" -> "Bearer ..."`).
+* **`contentType`**: Explicit `Content-Type` override when `Len(payload) > 0`. When omitted (`vbNullString`), auto-detects `application/json; charset=utf-8` (if trimmed payload starts with `{` or `[`) versus `application/x-www-form-urlencoded` (if payload contains `=`).
 
 ---
 
 ## 4. Section 2 — High-Level Convenience API
 
-### `HttpGetTextNet` / `HttpGetRequestNet`
+### `HttpGetTextNet`
 ```vb
-Public Function HttpGetTextNet(ByVal urlPath As String, Optional ByVal useAnsi As Boolean = False, Optional ByVal customHeaders As dictHandler = Nothing) As String
+Public Function HttpGetTextNet( _
+    ByVal urlPath As String, _
+    Optional ByVal useAnsi As Boolean = False, _
+    Optional ByVal customHeaders As dictHandler = Nothing) As String
+```
+Executes a `GET` request via `HttpExecuteNet` with optional ANSI decoding and custom headers.
+
+---
+
+### `HttpGetRequestNet`
+```vb
 Public Function HttpGetRequestNet(ByVal urlPath As String) As String
 ```
-* `HttpGetTextNet`: Executes a `GET` request with optional ANSI decoding and custom headers.
-* `HttpGetRequestNet`: Minimal backward-compatible `GET` wrapper (`UTF-8`, default headers).
+Minimal UTF-8 `GET` wrapper (`HttpExecuteNet("GET", urlPath)`).
+
+---
+
+### `HttpGetBinaryNet`
+```vb
+Public Function HttpGetBinaryNet( _
+    ByVal urlPath As String, _
+    Optional ByVal customHeaders As dictHandler = Nothing) As Byte()
+```
+Fetches raw binary bytes (images, PDFs, ZIPs, Excel workbooks) directly into a 0-based `Byte()` array in RAM while preserving active session cookies and TLS hardening. Returns an unallocated `Byte()` array on failure.
+
+---
+
+### `HttpDownloadFileNet`
+```vb
+Public Function HttpDownloadFileNet( _
+    ByVal urlPath As String, _
+    ByVal localPath As String, _
+    Optional ByVal customHeaders As dictHandler = Nothing) As Boolean
+```
+Downloads a binary resource using the active cookie/TLS session, resolves OneDrive paths via `FileHandler.ResolveLocalPathIO`, and persists bytes to disk via `FileHandler.StreamWriteBinaryIO`. Scrubs transient download buffers in `Cleanup:`.
 
 ---
 
@@ -83,25 +108,11 @@ Public Function HttpLoginNet( _
     ByVal passVal As String, _
     Optional ByVal checkString As String = "user_pass") As Boolean
 ```
-Convenience helper for traditional cookie/session web portals using HTML `application/x-www-form-urlencoded` login forms. URL-encodes credentials, posts to `urlLogin`, retains session cookies in `mPersistentHTTP`, wipes intermediate credential/response strings from RAM, and returns `True` if the returned HTML does not contain `checkString` (the login form input marker).
+Helper for cookie-based HTML form portals (`application/x-www-form-urlencoded`). Submits URL-encoded credentials via `POST`, retains session cookies in the singleton `WinHttpRequest` jar, checks that the returned HTML does not still contain `checkString` (e.g., the login password `<input>` name), and physically wipes both the credential payload and response HTML from RAM.
 
 ---
 
-### `HttpDownloadFileNet`
-```vb
-Public Function HttpDownloadFileNet(ByVal urlPath As String, ByVal localPath As String, Optional ByVal customHeaders As dictHandler = Nothing) As Boolean
-```
-Downloads a binary resource over the active session (preserving cookies and custom headers), resolves OneDrive paths via `FileHandler.ResolveLocalPathIO`, and writes the payload to disk via `FileHandler.StreamWriteBinaryIO`. Returns `True` on `HTTP 200..299` and successful disk write.
-
----
-
-### `HttpGetBinaryNet`
-```vb
-Public Function HttpGetBinaryNet(ByVal urlPath As String, Optional ByVal customHeaders As dictHandler = Nothing) As Byte()
-```
-Fetches raw response bytes into RAM (`Byte()`) on `HTTP 200..299` without disk I/O (ideal for hashing, PDFs, or images). Returns an unallocated `Byte()` array on non-2xx status or transport error.
-
----
+## 5. Section 3 — Universal Binary Multipart Upload Engine
 
 ### `HttpUploadNet`
 ```vb
@@ -113,44 +124,34 @@ Public Function HttpUploadNet( _
     Optional ByVal extraParams As dictHandler = Nothing, _
     Optional ByVal customFileName As String = vbNullString, _
     Optional ByVal fileMimeType As String = "text/csv", _
-    Optional ByVal includeAjaxHeader As Boolean = True) As String
+    Optional ByVal includeAjaxHeader As Boolean = True, _
+    Optional ByVal customHeaders As dictHandler = Nothing) As String
 ```
-Binary-safe `multipart/form-data` uploader. Assembles RFC 7578 multipart boundaries, raw file bytes, and additional form fields in a **single preallocated `Byte()` buffer** via `RtlMoveMemoryPtr`—preventing UTF-16 transcoding corruption on binary files (`.xlsx`, `.pdf`, `.zip`, `.png`) and avoiding $3\times$ RAM spikes.
-* **Parameters:**
-  * `urlPath`: Target upload endpoint.
-  * `fieldName`: Multipart form field name for the file part (e.g., `"file"`).
-  * `fileData`: Local/OneDrive file path when `isRawContent = False`, or raw text content to upload as a virtual file when `isRawContent = True`.
-  * `isRawContent`: Switches `fileData` interpretation between disk path (`False`) and in-memory UTF-8 string (`True`).
-  * `extraParams`: Optional `dictHandler` of additional form fields appended as separate multipart parts.
-  * `customFileName`: Overrides the `filename="..."` attribute in `Content-Disposition` (defaults to `"upload.csv"` when `isRawContent = True`, or the extracted filename from `fileData` supporting both `\` and `/` separators).
-  * `fileMimeType`: MIME type declared for the file part (default `"text/csv"`; pass `"application/octet-stream"`, `"application/pdf"`, etc. for binaries).
-  * `includeAjaxHeader`: Sends `X-Requested-With: XMLHttpRequest` when `True` (default).
-* **Returns:** UTF-8 decoded server response body on `HTTP 200..299`, or `vbNullString` on failure.
+Uploads either a local file (`isRawContent:=False`) or an in-memory UTF-8 text payload (`isRawContent:=True`) using RFC 7578 `multipart/form-data`.
+* **`fieldName`**: Form field name expected by the endpoint (e.g., `"file"` or `"dataset"`).
+* **`fileData`**: Local Unicode path / OneDrive URL when `isRawContent = False`, or raw text content when `isRawContent = True`.
+* **`extraParams`**: Optional `dictHandler` of additional form fields appended as discrete multipart parts.
+* **`customFileName`**: Overrides the `filename="..."` disposition attribute (defaults to extracted filename from path, or `"upload.csv"` when `isRawContent = True`).
+* **`fileMimeType`**: Part `Content-Type` header (defaults to `"text/csv"`; pass `"application/octet-stream"` for arbitrary binaries).
+* **`includeAjaxHeader`**: Injects `X-Requested-With: XMLHttpRequest` when `True` (default).
+* **`customHeaders`**: Optional `dictHandler` for `Authorization` or API-key headers.
 
 ---
 
-## 5. Section 3 — Session Management
+## 6. Section 4 — Session Management & URL Translators
 
-### `GetSession`
+### `GetSession` / `HttpResetSessionNet`
 ```vb
 Public Function GetSession() As Object
-```
-Returns the lazily initialized `WinHttp.WinHttpRequest.5.1` singleton instance. Exposed publicly so advanced callers can inspect `.Status`, `.StatusText`, or `.GetAllResponseHeaders()` after binary/upload operations.
-
----
-
-### `HttpResetSessionNet`
-```vb
 Public Sub HttpResetSessionNet()
 ```
-Aborts any in-flight request and destroys `mPersistentHTTP` (`Set mPersistentHTTP = Nothing`), purging all session cookies, keep-alive sockets, and cached credentials.
+* `GetSession`: Lazily instantiates and returns the singleton `WinHttp.WinHttpRequest.5.1` transport object (useful for inspecting `.Status` or `.GetAllResponseHeaders()` after binary/upload calls).
+* `HttpResetSessionNet`: Aborts any in-flight transport operation and destroys the singleton instance, purging all session cookies and pooled connections from process memory.
 
 ---
-
-## 6. Section 4 — Network Encoding Utilities
 
 ### `URLEncodeUTF8`
 ```vb
 Public Function URLEncodeUTF8(ByVal strSource As String) As String
 ```
-RFC 3986 percent-encoder backed by static lookup tables (`mHexLut(0..255)` and `mUnreservedUtf8(0..255)`). Converts `strSource` to UTF-8 bytes, preserves unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`, plus `*`), and encodes all other bytes as uppercase `%XX` in $O(n)$ time with **zero per-byte `BSTR` heap allocations**.
+Converts `strSource` to UTF-8 bytes and percent-encodes all bytes outside the RFC 3986 unreserved character set (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) using precomputed static lookup tables (`%XX` uppercase hex). Runs in strict $O(n)$ time with a single preallocated output `BSTR` and zero per-character heap allocations.
