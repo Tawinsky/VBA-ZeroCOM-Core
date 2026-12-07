@@ -6,7 +6,7 @@ All worksheet examples enforce:
 
 * **100% In-Memory Array Processing:** Zero cell-by-cell (`Range.Cells` / `Offset`) iteration; ranges are captured once via `.Value2` into 2D `Variant` arrays and written back in a single block operation.
 * **Explicit Workbook Context:** Procedures accept an explicit `targetWb As Workbook` parameter (defaulting safely to `ActiveWorkbook`) so they execute identically inside standalone `.xlsm` workbooks or compiled `.xlam` add-ins without `ThisWorkbook` sheet-lookup failures.
-* **Deterministic Environment & RAM Cleanup:** Excel calculation/screen states and sensitive `BSTR` buffers are always restored or scrubbed inside guaranteed `Cleanup:` blocks.
+* **Deterministic Environment & Non-Reentrant Cleanup:** Excel calculation/screen states and sensitive `BSTR` buffers are always restored or scrubbed inside `Cleanup:` blocks that explicitly execute `On Error GoTo 0` before propagating exceptions.
 
 ---
 
@@ -113,6 +113,7 @@ Public Sub JoinOrdersToProducts_BySku(Optional ByVal targetWb As Workbook = Noth
     wsOrders.Cells(1, 4).Resize(UBound(arrOut, 1), 3).Value2 = arrOut
 
 Cleanup:
+    On Error GoTo 0
     Application.DisplayAlerts = prevAlerts
     Application.Calculation = prevCalc
     Application.ScreenUpdating = prevScreen
@@ -215,6 +216,7 @@ Public Sub DeduplicateCompositeKey( _
     wsDest.Cells(1, 1).Resize(keepCount, lastCol).Value2 = outData
 
 Cleanup:
+    On Error GoTo 0
     Application.Calculation = prevCalc
     Application.ScreenUpdating = prevScreen
     If errNum <> 0 Then
@@ -321,7 +323,7 @@ End Function
 
 ### Scenario
 
-A workbook stored in a synced OneDrive folder needs to scan an `incoming` subfolder (containing filenames with non-ASCII Unicode characters such as `catálogo_otoño.csv` or `データ_01.csv`), merge all UTF-8 CSV payloads (stripping duplicate headers), write a clean UTF-8 BOM-less master file to `processed\consolidated_utf8.csv`, and strip any Windows *Mark of the Web* stream.
+A workbook stored in a synced OneDrive folder needs to scan an `incoming` subfolder (containing filenames with non-ASCII Unicode characters such as `catálogo_otoño.csv` or `データ_01.csv`), merge all UTF-8 CSV payloads (even if one of the CSVs is currently open in Excel), write a clean UTF-8 BOM-less master file to `processed\consolidated_utf8.csv`, and strip any Windows *Mark of the Web* stream.
 
 ### Implementation
 
@@ -342,6 +344,9 @@ Public Function ConsolidateUtf8CsvBatch(ByVal hostWb As Workbook) As Long
     Dim mergedChunks() As String
     Dim chunkCount As Long
     Dim finalPayload As String
+    Dim errNum As Long
+    Dim errSrc As String
+    Dim errDesc As String
 
     On Error GoTo EH
 
@@ -407,19 +412,19 @@ Public Function ConsolidateUtf8CsvBatch(ByVal hostWb As Workbook) As Long
     End If
 
 Cleanup:
+    On Error GoTo 0
     Erase mergedChunks
     finalPayload = vbNullString
+    If errNum <> 0 Then
+        Err.Raise errNum, errSrc, errDesc
+    End If
     Exit Function
 
 EH:
-    Dim errNum As Long
-    Dim errSrc As String
-    Dim errDesc As String
     errNum = Err.Number
-    errSrc = Err.Source
+    errSrc = IIf(Len(Err.Source) > 0, Err.Source, "ConsolidateUtf8CsvBatch")
     errDesc = Err.Description
-    Erase mergedChunks
-    Err.Raise errNum, errSrc, errDesc
+    Resume Cleanup
 End Function
 
 Private Function TrimTrailingCrLf(ByVal textIn As String) As String
@@ -439,7 +444,7 @@ End Function
 
 ### Engineering Notes
 
-* **Zero ANSI Path Corruption:** Because `ListFilesIO` (`FindFirstFileW`) and `StreamReadUTF8IO` (`CreateFileW`) operate on native UTF-16 pointers, files named in Japanese, Cyrillic, Greek, or accented Latin scripts open cleanly regardless of Windows regional locale.
+* **Zero ANSI Path Corruption & Concurrent Read Sharing:** Because `ListFilesIO` (`FindFirstFileW`) and `StreamReadUTF8IO` (`CreateFileW` with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`) operate on native UTF-16 pointers, files named in Japanese, Cyrillic, Greek, or accented Latin scripts open cleanly even while open in Excel.
 * **Memory Ceiling:** `Join(mergedChunks, vbCrLf)` allocates a single contiguous string in $O(N)$ total bytes rather than quadratic `finalPayload = finalPayload & ...` concatenation. Keep total batch size below ~250 MB on 32-bit Office.
 
 ---
@@ -513,6 +518,7 @@ Public Function SyncBatchReportToApi( _
     SyncBatchReportToApi = True
 
 Cleanup:
+    On Error GoTo 0
     ' 5. Mandatory RAM & session hygiene (executes on both success and error paths)
     authHeaders.Clear
     formFields.Clear

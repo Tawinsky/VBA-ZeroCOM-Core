@@ -1,4 +1,4 @@
-# `FileHandler` API Reference (`v2.4.2`)
+# `FileHandler` API Reference (`v2.4.3`)
 
 * **Source File:** [`src/FileHandler.bas`](../src/FileHandler.bas)
 * **Module Type:** Standard Module (`Option Private Module`)
@@ -14,8 +14,9 @@
 
 ### Core Guarantees
 * **100% UTF-16 Path Fidelity:** Every stream and filesystem call passes raw UTF-16 `BSTR` pointers (`StrPtr`) directly to Win32 `*W` kernel functions, supporting filenames outside the active system ANSI codepage (`CP_ACP`).
+* **Concurrent Lock-Tolerant Reads:** Read operations open files with `FILE_SHARE_READ Or FILE_SHARE_WRITE Or FILE_SHARE_DELETE` (`&H7`), allowing UTF-8 and binary reads even when the target CSV/file is concurrently held open in read/write mode by Excel, OneDrive sync, or endpoint scanners.
 * **Transparent OneDrive Path Resolution:** High-level stream and file operations invoke `ResolveLocalPathIO` automatically so synced OneDrive `https://` URLs resolve to local disk paths when available.
-* **Deterministic Handle Closure:** All `CreateFileW` handles are guaranteed to close in `Cleanup:` blocks before any Win32 I/O exception is propagated.
+* **Deterministic Handle Closure & Non-Reentrant Cleanup:** All `CreateFileW` handles close inside guaranteed `Cleanup:` blocks that disarm local error traps (`On Error GoTo 0`) prior to propagating any Win32 I/O exception.
 * **Zero `Integer` ABI Compliance:** Cross-bitness Win32 structures (`WIN32_FIND_DATAW`, `SHFILEOPSTRUCTW`) avoid 16-bit VBA `Integer` variables while preserving exact 1-byte packing on 32-bit Office (`30` bytes) and 8-byte alignment on 64-bit Office (`56` bytes).
 
 ---
@@ -24,7 +25,7 @@
 
 | Category | Procedures | Error Behavior |
 | :--- | :--- | :--- |
-| **Stream Persistence** | `StreamWriteUTF8IO`, `StreamReadUTF8IO`, `StreamWriteBinaryIO`, `StreamReadBinaryIO` | Closes open Win32 handles, erases transient buffers, and raises **`Err 75`** (*Path/File access error* including `Err.LastDllError`) on Win32 open/read/write failure, or **`Err 6`** (*Overflow*) if a target file exceeds the $2^{31} - 1$ byte (~2 GB) single-buffer ceiling. Note: Reading a *non-existent* file returns `vbNullString` / unallocated `Byte()` without raising. |
+| **Stream Persistence** | `StreamWriteUTF8IO`, `StreamReadUTF8IO`, `StreamWriteBinaryIO`, `StreamReadBinaryIO` | Disarms local error handling (`On Error GoTo 0`), closes open Win32 handles, erases transient buffers, and raises **`Err 75`** (*Path/File access error* including captured `Err.LastDllError`) on Win32 open/read/write failure, or **`Err 6`** (*Overflow*) if a target file exceeds the $2^{31} - 1$ byte (~2 GB) single-buffer ceiling. Note: Reading a *non-existent* file returns `vbNullString` / unallocated `Byte()` without raising. |
 | **Boolean Filesystem Ops** | `FileExistsIO`, `FolderExistsIO`, `FolderCreateIO`, `FileCopyIO`, `FolderDeleteRecursiveIO` | Non-throwing; return `True` on success and `False` on missing paths, access denial, or invalid arguments. |
 | **Idempotent Void Ops** | `FileDeleteIO`, `UnblockLocalFile`, `FileMoveIO`, `SecureWipeString` | Non-throwing; safely no-op if the target file, Alternate Data Stream, or string buffer is absent/empty. |
 
@@ -36,9 +37,9 @@
 ```vb
 Public Sub StreamWriteUTF8IO(ByVal filePath As String, ByVal fileContent As String, Optional ByVal includeBOM As Boolean = False)
 ```
-Encodes `fileContent` as UTF-8 and writes it to `filePath` via `CreateFileW` (`CREATE_ALWAYS`) and `WriteFile`, overwriting any existing file.
+Encodes `fileContent` as UTF-8 and writes it to `filePath` via `CreateFileW` (`CREATE_ALWAYS`, `FILE_SHARE_READ`) and `WriteFile`, overwriting any existing file.
 * **`includeBOM`**: When `True`, writes the 3-byte UTF-8 Byte Order Mark (`EF BB BF`) prior to the payload. Defaults to `False`.
-* **Raises:** `Err 75` if the path cannot be opened or written.
+* **Raises:** `Err 75` if the path cannot be opened or written (e.g., locked for writing by another process).
 
 ---
 
@@ -46,9 +47,9 @@ Encodes `fileContent` as UTF-8 and writes it to `filePath` via `CreateFileW` (`C
 ```vb
 Public Function StreamReadUTF8IO(ByVal filePath As String) As String
 ```
-Reads `filePath` into memory via `StreamReadBinaryIO` and decodes its UTF-8 bytes into a VBA UTF-16 `String`.
+Reads `filePath` into memory via `StreamReadBinaryIO` (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`) and decodes its UTF-8 bytes into a VBA UTF-16 `String`.
 * **Returns:** Decoded text, or `vbNullString` if the file does not exist or has 0 bytes.
-* **Raises:** `Err 6` if file size $\ge 2\text{ GB}$; `Err 75` on locked/unreadable file.
+* **Raises:** `Err 6` if file size $\ge 2\text{ GB}$; `Err 75` on exclusive-lock or Win32 read failure.
 
 ---
 
@@ -56,7 +57,7 @@ Reads `filePath` into memory via `StreamReadBinaryIO` and decodes its UTF-8 byte
 ```vb
 Public Sub StreamWriteBinaryIO(ByVal filePath As String, ByRef abytData() As Byte)
 ```
-Writes `abytData` directly to `filePath` via `CreateFileW` (`CREATE_ALWAYS`) and `WriteFile`. Supports any array lower bound (`LBound`); writes an empty 0-byte file if `abytData` is unallocated.
+Writes `abytData` directly to `filePath` via `CreateFileW` (`CREATE_ALWAYS`, `FILE_SHARE_READ`) and `WriteFile`. Supports any array lower bound (`LBound`); writes an empty 0-byte file if `abytData` is unallocated.
 * **Raises:** `Err 75` on Win32 open/write failure.
 
 ---
@@ -65,7 +66,7 @@ Writes `abytData` directly to `filePath` via `CreateFileW` (`CREATE_ALWAYS`) and
 ```vb
 Public Function StreamReadBinaryIO(ByVal filePath As String) As Byte()
 ```
-Reads an entire file into a 0-based `Byte()` array (`0 To fileSize - 1`) using `CreateFileW` (`OPEN_EXISTING`, `FILE_SHARE_READ`) and `ReadFile`.
+Reads an entire file into a 0-based `Byte()` array (`0 To fileSize - 1`) using `CreateFileW` (`OPEN_EXISTING`, `FILE_SHARE_READ Or FILE_SHARE_WRITE Or FILE_SHARE_DELETE`) and `ReadFile`.
 * **Returns:** 0-based `Byte()` array, or an unallocated `Byte()` array if the file does not exist or is 0 bytes.
 * **Raises:** `Err 6` if file size $\ge 2\text{ GB}$; `Err 75` on Win32 open/read failure.
 
