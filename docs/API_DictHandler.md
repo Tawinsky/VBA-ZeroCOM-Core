@@ -1,20 +1,21 @@
-# `dictHandler` API Reference (`v1.1.0`)
+# `dictHandler` API Reference (`v1.1.1`)
 
 * **Source File:** [`src/dictHandler.cls`](../src/dictHandler.cls)
-* **Module Type:** Class Module (`Attribute VB_PredeclaredId = False`)
+* **Module Type:** Class Module (`Attribute VB_PredeclaredId = False`, `Option Compare Binary`)
 * **Architectural Tier:** Layer 0 — Strict Zero-COM
-* **System Dependencies:** `kernel32.dll` (`RtlMoveMemory` memory copy intrinsic only)
+* **System Dependencies:** `VBE7.dll` (`VarPtr` array descriptor bind on init/terminate) & `kernel32.dll` (`RtlMoveMemory` / `RtlFillMemory` during init/rehash only; **zero P/Invoke calls in lookup/insert hot paths**)
 * **Supported Runtimes:** Windows VBA7+ (32-bit and 64-bit)
 
 ---
 
 ## 1. Overview & Behavioral Contracts
 
-`dictHandler` is a deterministic, case-sensitive (`vbBinaryCompare`) hash map engineered as a Zero-COM replacement for `Scripting.Dictionary`.
+`dictHandler` is a deterministic, case-sensitive (`Option Compare Binary`) hash map engineered as a Zero-COM replacement for `Scripting.Dictionary`.
 
 ### Core Guarantees
+* **Zero-Copy `SafeArray1D` Hot Path:** Maps a locked 32-bit `Long()` word span directly onto `StrPtr(keyText)` in native VBA memory—eliminating both per-character `BSTR` allocations and per-key `DllFunctionCall` P/Invoke marshalling overhead (`~3x–5x` faster than buffer-copy hashing).
 * **Strict Key Typing:** Keys must be `String` (`VarType(Key) = vbString`). Passing numbers, `Null`, `Empty`, `Nothing`, or objects as keys raises `Err 5` immediately—no silent type coercion is performed.
-* **Binary Key Comparison:** `"SKU-01"` and `"sku-01"` evaluate to distinct hashes and distinct entries. Normalize keys upstream (`UCase$` / `LCase$`) when case-insensitive semantics are required.
+* **Binary Key Comparison:** `"SKU-01"` and `"sku-01"` evaluate to distinct hashes and distinct entries using VBE's native binary `EqStr` (`=`) opcode. Normalize keys upstream (`UCase$` / `LCase$`) when case-insensitive semantics are required.
 * **Unrestricted `Variant` Values:** Values can store scalars, arrays, `Empty`, `Null`, or COM/VBA object references (`IsObject` handled automatically via `Set`).
 * **Bit-Exact x86 / x64 Parity:** `HashDjb2Xor33` produces identical 31-bit positive hash codes and bucket placements on both 32-bit and 64-bit Office.
 * **Default Member Support:** `Item` declares `Attribute Item.VB_UserMemId = 0`, enabling `val = map("key")` shorthand when imported via `File -> Import File...`. Calling `map("key") = x` on the left-hand side of an assignment is intentionally disallowed; mutations must explicitly choose `.Add` (strict) or `.SetValue` (upsert).
@@ -34,8 +35,8 @@
 
 ## 3. Lifecycle Methods
 
-### `Class_Initialize` *(Internal)*
-Automatically invoked on `New dictHandler`. Preallocates the reusable 32-bit UTF-16 hashing buffer (`128` words = `256` UTF-16 characters) and initializes storage to `16` buckets.
+### `Class_Initialize` / `Class_Terminate` *(Internal)*
+Automatically invoked on `New dictHandler` and teardown (`Set map = Nothing`). `Class_Initialize` binds the locked zero-copy `SafeArray1D` word span (`mSpanWords`) and initializes storage to `16` buckets (`mGrowThreshold = 12`). `Class_Terminate` zeroes `pvData` and detaches the custom `SafeArray1D` pointer cleanly before VBE reclaims the class instance.
 
 ### `Clear`
 ```vb
@@ -165,7 +166,7 @@ Public Property Get TombstoneRatio() As Double
 ```
 Telemetry ratios for memory and density profiling:
 * `LiveLoadFactor`: $\text{LiveCount} / \text{BucketCount}$
-* `UsedLoadFactor`: $(\text{LiveCount} + \text{Tombstones}) / \text{BucketCount}$ (growth threshold: $> 0.75$; cleanup threshold: $> 0.90$)
+* `UsedLoadFactor`: $(\text{LiveCount} + \text{Tombstones}) / \text{BucketCount}$ (growth threshold: $\ge 0.75$; cleanup threshold: $> 0.90$)
 * `TombstoneRatio`: $\text{Tombstones} / \text{UsedCount}$ (cleanup threshold: $> 0.30$)
 
 ---

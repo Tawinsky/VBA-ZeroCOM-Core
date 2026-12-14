@@ -14,8 +14,8 @@ In enterprise Excel/VBA deployments, external COM libraries introduce two distin
 ### Layer 0 — Strict Zero-COM (`dictHandler.cls`, `FileHandler.bas`)
 
 * **Zero `CreateObject` calls** and **zero `IDispatch` late-binding**.
-* `dictHandler.cls` operates entirely over contiguous native VBA arrays (`Long()` buckets + `Entry()` UDTs) and uses a single Win32 memory intrinsic (`RtlMoveMemory`) to read UTF-16 code units without temporary string allocations.
-* `FileHandler.bas` invokes flat C exports in core Windows system DLLs (`kernel32.dll`, `shell32.dll`, `crypt32.dll`, `version.dll`) via `Declare PtrSafe` pointers (`StrPtr` / `VarPtr`).
+* `dictHandler.cls` (`v1.1.1`) operates entirely over contiguous native VBA arrays (`Long()` buckets + `Entry()` UDTs) and binds a locked `SafeArray1D` span once during `Class_Initialize` so hot-path hashing and lookups execute **zero P/Invoke calls and zero heap allocations**.
+* `FileHandler.bas` (`v2.4.3`) invokes flat C exports in core Windows system DLLs (`kernel32.dll`, `shell32.dll`, `crypt32.dll`, `version.dll`) via `Declare PtrSafe` pointers (`StrPtr` / `VarPtr`).
 
 ### Layer 1 — Zero-Reference OS Transport (`NetHandler.bas`)
 
@@ -23,23 +23,24 @@ In enterprise Excel/VBA deployments, external COM libraries introduce two distin
 * Wraps the Windows-native `WinHttp.WinHttpRequest.5.1` COM component (`winhttp.dll`) inside a managed singleton session.
 * Why `WinHTTP` instead of raw Winsock (`ws2_32.dll`) + SChannel (`secur32.dll`)? Implementing manual TLS 1.2/1.3 handshakes and HTTP/1.1 chunked framing in pure VBA pointer arithmetic requires thousands of lines of crash-prone buffer management while calling the exact same OS SChannel stack that `winhttp.dll` already executes in native C++.
 
-## 2. `dictHandler.cls` (`v1.1.0`) Internals
+## 2. `dictHandler.cls` (`v1.1.1`) Internals
 
 ### Separate Chaining Over Contiguous Arrays
 
 Instead of allocating individual heap objects per node (which causes severe COM reference-counting teardown pauses when freeing $>100\text{k}$ nodes in VBA), `dictHandler` stores all nodes inside a contiguous `Entry` UDT array:
 
-* `mBuckets() As Long`: Sized to a power of two ($2^4 = 16$ initial capacity). Stores the 0-based index of the head `Entry` in each bucket, or `-1` (`SENTINEL_NONE`) when empty. Bucket lookup uses bitmasking (`hashCode And (mBucketCount - 1)`) rather than modulo division.
+* `mBuckets() As Long`: Sized to a power of two ($2^4 = 16$ initial capacity). Stores the 0-based index of the head `Entry` in each bucket, or `-1` (`SENTINEL_NONE`) when empty. Bucket initialization uses SIMD-accelerated `RtlFillMemory(..., &HFF)` (setting all 32-bit two's-complement slots to `-1` in a single block operation), and bucket lookup uses bitmasking (`hashCode And (mBucketCount - 1)`).
 * `mEntries() As Entry`: Append-only slot region containing `Key As String`, `Value As Variant`, `Hash As Long`, `NextIndex As Long`, and `State As Byte` (`0 = UNUSED`, `1 = LIVE`, `2 = TOMBSTONE`).
+* **Inlined Hot Paths & `Option Compare Binary`:** Lookup and mutation methods (`Add`, `SetValue`, `Exists`, `Item`, `TryGet`, `Remove`) inline chain traversal directly, compare 32-bit `.Hash` first, and evaluate string equality via VBE's native `EqStr` (`=`) opcode under `Option Compare Binary` (which checks `LenB` in $O(1)$ before `memcmp`, eliminating `StrComp` function-call overhead).
 
-### Zero-Allocation `Djb2Xor33` Hashing
+### Zero-Copy `SafeArray1D` `Djb2Xor33` Hashing (Zero P/Invoke per Key)
 
-Standard VBA hash functions iterate keys using `AscW(Mid$(keyText, i, 1))`, forcing `SysAllocStringLen` and `SysFreeString` on the COM heap for **every character of every lookup**.
+Standard VBA hash functions iterate keys using `AscW(Mid$(keyText, i, 1))` (forcing a `BSTR` heap allocation per character), and even `RtlMoveMemory`-based word buffers pay `~5 µs` of `DllFunctionCall` + `GetLastError` P/Invoke overhead per lookup on 64-bit VBA.
 
-`dictHandler` eliminates per-character allocations:
+`dictHandler v1.1.1` eliminates **both** heap allocations and per-key P/Invoke calls:
 
-1. A module-level reusable buffer `mWordBuf() As Long` (initialized to 128 `Long` elements = 256 UTF-16 characters, doubling on demand) receives raw UTF-16 code units from `StrPtr(keyText)` in a single `RtlMoveMemory` call (`wordCount * 4` bytes).
-2. Each 32-bit `Long` word unpacks two 16-bit UTF-16 code units (`ch1` in low word, `ch2` in high word) directly in CPU L1 cache without using VBA's 16-bit `Integer` type.
+1. During `Class_Initialize`, an ABI-exact `SafeArray1D` descriptor (`cDims = 1`, `FADF_AUTO Or FADF_FIXEDSIZE`, `cbElements = 4`, `cLocks = 1`) is bound once to `mSpanWords() As Long` via `VBE7.dll!VarPtr` and detached cleanly in `Class_Terminate`.
+2. During `HashDjb2Xor33(ByRef keyText As String)`, `mSaDesc.pvData` is pointed directly at `StrPtr(keyText)` in native VBA memory (`cElements = (keyLen + 1) \ 2`), unpacking two 16-bit UTF-16 `WCHAR`s per 32-bit `Long` word directly from the `BSTR` payload and resetting `pvData = 0` on exit. On 64-bit VBA, the main loop unrolls pairs of 32-bit words (4 UTF-16 characters per iteration), applying the 31-bit mask once every 4 characters.
 
 ### Bit-Exact 32-bit vs. 64-bit Hash Parity
 
@@ -57,8 +58,8 @@ On 32-bit VBA, multiplying a 31-bit `Long` by `33` overflows signed 32-bit `Long
 ### Tombstone & Load-Factor Maintenance Gates
 
 * **Deletion (`Remove`):** Unlinks the entry from its singly linked bucket chain in $O(1)$ average time, clears `Key` and `Value` immediately (preventing object reference leaks), and marks the slot `STATE_TOMBSTONE`.
-* **Compaction (`RehashClean`):** Triggered automatically during `Remove` or prior to insertion when `TombstoneRatio > 0.3` or `UsedLoadFactor > 0.9`. Compacts all `STATE_LIVE` entries into a dense `0 .. mLiveCount - 1` region and resets `mTombstones = 0`.
-* **Growth (`RehashGrow`):** Triggered prior to insertion when `(mUsedCount + 1) / mBucketCount > 0.75`. Doubles `mBucketCount` using a `Double` pre-check to raise deterministic `Err 6` before signed 32-bit `Long` overflow.
+* **Compaction (`RehashClean`):** Triggered automatically during `Remove` or prior to insertion when `mTombstones > 0` and either `TombstoneRatio > 0.3` or `UsedLoadFactor > 0.9`. Compacts all `STATE_LIVE` entries into a dense `0 .. mLiveCount - 1` region and resets `mTombstones = 0`.
+* **Growth (`RehashGrow`):** Checked via a precomputed integer threshold (`mUsedCount >= mGrowThreshold`, where `mGrowThreshold = (mBucketCount \ 4) * 3`, i.e., `0.75` load factor without per-insert floating-point division). Doubles `mBucketCount` using a `Double` pre-check to raise deterministic `Err 6` before signed 32-bit `Long` overflow.
 
 ## 3. `FileHandler.bas` (`v2.4.3`) Internals & Win32 ABI
 

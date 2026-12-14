@@ -48,7 +48,7 @@ Public Function HttpExecuteNet( _
     Optional ByVal contentType As String = vbNullString) As String
 ```
 Central HTTP/HTTPS orchestrator supporting `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and custom verbs.
-* **`payload`**: Optional request body encoded to UTF-8 bytes prior to transmission and physically wiped from RAM (`SecureWipeString payload`) in `Cleanup:`. Note: If the caller wants to retain a string variable in memory, pass a copy or expression; passing a variable directly scrubs its buffer after send.
+* **`payload`**: Optional request body encoded to UTF-8 bytes prior to transmission and physically wiped from RAM (`SecureWipeString payload`) in `Cleanup:`. Note: Because `payload` is `ByVal`, the caller's original string variable remains intact unless scrubbed explicitly by the caller.
 * **`useAnsi`**: Decodes response bytes via `FileHandler.AnsiBytesToStringIO` (`CP_ACP`) when `True`, or `FileHandler.UTF8BytesToStringIO` (`CP_UTF8`) when `False` (default).
 * **`customTimeout`**: Custom receive timeout in milliseconds (defaults to `60,000 ms` when $\le 0$; resolve = `5,000 ms`, connect = `5,000 ms`, send = `30,000 ms`).
 * **`customHeaders`**: Optional `dictHandler` mapping header names to header values (e.g., `"Authorization" -> "Bearer ..."`).
@@ -124,17 +124,15 @@ Public Function HttpUploadNet( _
     Optional ByVal extraParams As dictHandler = Nothing, _
     Optional ByVal customFileName As String = vbNullString, _
     Optional ByVal fileMimeType As String = "text/csv", _
-    Optional ByVal includeAjaxHeader As Boolean = True, _
-    Optional ByVal customHeaders As dictHandler = Nothing) As String
+    Optional ByVal includeAjaxHeader As Boolean = True) As String
 ```
-Uploads either a local file (`isRawContent:=False`) or an in-memory UTF-8 text payload (`isRawContent:=True`) using RFC 7578 `multipart/form-data`.
+Uploads either a local file (`isRawContent:=False`) or an in-memory UTF-8 text payload (`isRawContent:=True`) using RFC 7578 `multipart/form-data`, automatically reusing cookies stored in the singleton `WinHttpRequest` session.
 * **`fieldName`**: Form field name expected by the endpoint (e.g., `"file"` or `"dataset"`).
 * **`fileData`**: Local Unicode path / OneDrive URL when `isRawContent = False`, or raw text content when `isRawContent = True`.
 * **`extraParams`**: Optional `dictHandler` of additional form fields appended as discrete multipart parts.
 * **`customFileName`**: Overrides the `filename="..."` disposition attribute (defaults to extracted filename from path, or `"upload.csv"` when `isRawContent = True`).
 * **`fileMimeType`**: Part `Content-Type` header (defaults to `"text/csv"`; pass `"application/octet-stream"` for arbitrary binaries).
 * **`includeAjaxHeader`**: Injects `X-Requested-With: XMLHttpRequest` when `True` (default).
-* **`customHeaders`**: Optional `dictHandler` for `Authorization` or API-key headers.
 
 ---
 
