@@ -29,13 +29,13 @@ In enterprise Excel/VBA deployments, external COM libraries introduce two distin
 
 Instead of allocating individual heap objects per node (which causes severe COM reference-counting teardown pauses when freeing $>100\text{k}$ nodes in VBA), `dictHandler` stores all nodes inside a contiguous `Entry` UDT array:
 
-* `mBuckets() As Long`: Sized to a power of two ($2^4 = 16$ initial capacity). Stores the 0-based index of the head `Entry` in each bucket, or `-1` (`SENTINEL_NONE`) when empty. Bucket initialization uses SIMD-accelerated `RtlFillMemory(..., &HFF)` (setting all 32-bit two's-complement slots to `-1` in a single block operation), and bucket lookup uses bitmasking (`hashCode And (mBucketCount - 1)`).
+* `mBuckets() As Long`: Sized to a power of two ($2^4 = 16$ initial capacity). Stores the 0-based index of the head `Entry` in each bucket, or `-1` (`SENTINEL_NONE`) when empty. Bucket initialization uses `RtlFillMemory(..., &HFF)` (setting all 32-bit two's-complement slots to `-1` in a single block operation), and bucket lookup uses bitmasking (`hashCode And (mBucketCount - 1)`).
 * `mEntries() As Entry`: Append-only slot region containing `Key As String`, `Value As Variant`, `Hash As Long`, `NextIndex As Long`, and `State As Byte` (`0 = UNUSED`, `1 = LIVE`, `2 = TOMBSTONE`).
 * **Inlined Hot Paths & `Option Compare Binary`:** Lookup and mutation methods (`Add`, `SetValue`, `Exists`, `Item`, `TryGet`, `Remove`) inline chain traversal directly, compare 32-bit `.Hash` first, and evaluate string equality via VBE's native `EqStr` (`=`) opcode under `Option Compare Binary` (which checks `LenB` in $O(1)$ before `memcmp`, eliminating `StrComp` function-call overhead).
 
 ### Zero-Copy `SafeArray1D` `Djb2Xor33` Hashing (Zero P/Invoke per Key)
 
-Standard VBA hash functions iterate keys using `AscW(Mid$(keyText, i, 1))` (forcing a `BSTR` heap allocation per character), and even `RtlMoveMemory`-based word buffers pay `~5 µs` of `DllFunctionCall` + `GetLastError` P/Invoke overhead per lookup on 64-bit VBA.
+Standard VBA hash functions iterate keys using `AscW(Mid$(keyText, i, 1))` (forcing a `BSTR` heap allocation per character), and even `RtlMoveMemory`-based word buffers incur fixed `DllFunctionCall` marshalling plus Win32 `GetLastError` TLS capture overhead on every key operation.
 
 `dictHandler v1.1.1` eliminates **both** heap allocations and per-key P/Invoke calls:
 

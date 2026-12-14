@@ -34,7 +34,7 @@ The library is structured into two explicit dependency tiers so projects can imp
 | :--- | :--- | :--- |
 | **Corporate EDR / GPO blocks** | `CreateObject("Scripting.Dictionary")` / `FSO` blocked when `scrrun.dll` is restricted | Native VBA memory arrays (`dictHandler`) and direct Win32 kernel calls (`FileHandler`) |
 | **Unicode file & path corruption** | VBA `Open`, `Dir$`, and `Kill` convert paths to system ANSI (`CP_ACP`), failing on non-local scripts | End-to-end UTF-16 `StrPtr` handles via `CreateFileW`, `FindFirstFileW`, and `DeleteFileW` |
-| **UTF-8 BOM & stream overhead** | `ADODB.Stream` adds COM overhead and forces BOM or temp buffers | Direct `WideCharToMultiByte` (`CP_UTF8`) + `WriteFile` with optional BOM control (up to **44x faster** UTF-8 reads) |
+| **UTF-8 BOM & stream overhead** | `ADODB.Stream` adds COM marshalling overhead and forces BOM or intermediate buffers | Direct `WideCharToMultiByte` (`CP_UTF8`) + `WriteFile` with explicit BOM control and zero COM instantiation |
 | **Per-character hashing & P/Invoke cost** | `Mid$` / `AscW` loops allocate a `BSTR` per character; per-key `RtlMoveMemory` incurs P/Invoke overhead | Zero-copy `SafeArray1D` `Long()` span mapped directly to `StrPtr(key)` (**zero heap allocs & zero API calls per lookup**) |
 | **32-bit vs. 64-bit hash drift** | Overflow workarounds alter hash distribution across Office bitness | Split 16-bit limb arithmetic on x86 produces bit-identical hashes to x64 `LongLong` |
 | **OneDrive `https://` workbook paths** | `ThisWorkbook.Path` returns cloud URLs that break local file I/O | `ResolveLocalPathIO` maps synced OneDrive Consumer/Commercial URLs back to local disk paths |
@@ -45,15 +45,15 @@ The library is structured into two explicit dependency tiers so projects can imp
 
 ## Reproducible Benchmarks & Live Public Demos ([`demos/`](demos/README.md))
 
-All benchmarks use Win32 `QueryPerformanceCounter` ($\mu\text{s}$ resolution) and deterministic PRNG datasets with zero `.xlsm` binary blobs required. Import any standalone `.bas` module from [`demos/`](demos/README.md) to reproduce on your hardware:
+All benchmarks use Win32 `QueryPerformanceCounter` ($\mu\text{s}$ resolution) and deterministic PRNG datasets with zero `.xlsm` binary blobs required. Import any standalone `.bas` module from [`demos/`](demos/README.md) to measure throughput on your own hardware:
 
-| Suite Module | Workload | Reference Highlight (Excel 64-bit VBA7) |
+| Suite Module | Workload | Architectural Invariant & Verified Capability |
 | :--- | :--- | :--- |
-| [`Bench_01_HashEngine.bas`](demos/Bench_01_HashEngine.bas) | $50,000$ keys (Insert, 50/50 Hit-Miss, Upsert, 40% Churn) | `~2.94 µs/insert` (`339k ops/s`) & `~4.10 µs/lookup` in pure VBA p-code; faster than C++ `VBA.Collection` on insert/upsert. |
-| [`Bench_02_GridVsMemoryETL.bas`](demos/Bench_02_GridVsMemoryETL.bas) | $100,000$ orders joined against $2,000$ master SKUs | **`182.5 ms`** (`547k rows/s`) with `dictHandler.TryGet` vs. `112.2 s` projected for `Range.Cells` + `.Find` (**`>600x` faster**). |
-| [`Bench_03_UnicodeStreamIO.bas`](demos/Bench_03_UnicodeStreamIO.bas) | $50,000$-row multilingual UTF-8 CSV + CJK/Greek paths | **`22.3 ms`** full write+read round-trip vs. `598.2 ms` in `ADODB.Stream` (**`44x` faster** UTF-8 read) + zero `Error 32` on locked files. |
-| [`Demo_01_PublicMacroETL.bas`](demos/Demo_01_PublicMacroETL.bas) | Live European Central Bank (ECB) 90-day EuroFX XML $\rightarrow$ $50\text{k}$ orders | Fetches live ECB XML over TLS, parses `<Cube>` nodes Zero-COM, normalizes $50\text{k}$ multi-CCY invoices to `EUR`, and dumps $350\text{k}$ cells. |
-| [`Demo_02_RestAndMultipart.bas`](demos/Demo_02_RestAndMultipart.bas) | Live `postman-echo.com` REST + Binary Multipart + RAM Wipe | Verifies LUT `URLEncodeUTF8`, Bearer auth headers, TLS Keep-Alive reuse, raw `0x89/0x00/0xFF` binary upload, and `SecureWipeString`. |
+| [`Bench_01_HashEngine.bas`](demos/Bench_01_HashEngine.bas) | $50,000$ keys (Insert, 50/50 Hit-Miss, Upsert, 40% Churn) | Compares `dictHandler v1.1.1` (zero-copy `SafeArray1D` word span) vs. `Scripting.Dictionary` and `VBA.Collection` with exact checksum parity. |
+| [`Bench_02_GridVsMemoryETL.bas`](demos/Bench_02_GridVsMemoryETL.bas) | $100,000$ orders joined against $2,000$ master SKUs | Contrasts per-cell `Range.Cells` + `.Find` COM marshalling against 2D `Variant()` RAM arrays backed by single-lookup `dictHandler.TryGet`. |
+| [`Bench_03_UnicodeStreamIO.bas`](demos/Bench_03_UnicodeStreamIO.bas) | $50,000$-row multilingual UTF-8 CSV + CJK/Greek paths | Measures `CreateFileW` UTF-8 round-trip vs. `ADODB.Stream`, CJK/Greek filename fidelity vs. `VBA.Open`, and concurrent `&H7` lock sharing (zero `Error 32`). |
+| [`Demo_01_PublicMacroETL.bas`](demos/Demo_01_PublicMacroETL.bas) | Live European Central Bank (ECB) 90-day EuroFX XML $\rightarrow$ $50\text{k}$ orders | Fetches live ECB XML over TLS, parses `<Cube>` nodes Zero-COM (no `MSXML2`), normalizes $50\text{k}$ multi-currency invoices to `EUR` in place, and dumps $350\text{k}$ cells. |
+| [`Demo_02_RestAndMultipart.bas`](demos/Demo_02_RestAndMultipart.bas) | Live `postman-echo.com` REST + Binary Multipart + RAM Wipe | Audits LUT `URLEncodeUTF8`, Bearer auth headers, TLS Keep-Alive reuse, raw `0x89/0x00/0xFF` binary multipart upload, and `SecureWipeString`. |
 
 ---
 
